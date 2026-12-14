@@ -38,7 +38,15 @@ uuid = { version = "1", features = ["v4"] }
 # ONNX Runtime 绑定（M-C1）。load-dynamic：运行时加载 onnxruntime.dll
 # （随包分发 / HSE_ORT_DYLIB_PATH），CI 无需下载 import lib。
 # 若改静态链接：去掉 load-dynamic 并在构建环境设 ORT_LIB_LOCATION。
-ort = { version = "2.0.0-rc.10", default-features = false, features = ["load-dynamic"] }
+#
+# ⚠ 必须用 `=` 精确锁定 rc.10，不可写 "2.0.0-rc.10"：
+#   Cargo 的 ^ 语义对预发布版同样生效，"2.0.0-rc.10" 会解析到更高的
+#   rc.11…rc.15（已实测 crates.io 存在至 rc.15）。rc.11+ 有破坏性 API 变更：
+#     - Session::builder() 需传入 &Environment（rc.10 无参）
+#     - EnvironmentBuilder::commit() 改名为 build()
+#     - init_from() 返回 Result<_, LoadDynamicError>（rc.10 直接返回 builder）
+#   且 rc.10 ↔ ONNX Runtime 1.22.x 是已验证的 DLL 配套红线，升级会破坏随包 DLL。
+ort = { version = "=2.0.0-rc.10", default-features = false, features = ["load-dynamic"] }
 
 hse-core = { path = "crates/hse-core" }
 hse-video = { path = "crates/hse-video" }

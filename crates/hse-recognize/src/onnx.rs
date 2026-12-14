@@ -394,17 +394,16 @@ impl OnnxRecognizer {
         // load-dynamic：显式指定 DLL 路径。ort 环境为进程全局，
         // 重复 commit 返回 Err（已初始化），忽略即可；首次失败会在
         // create_session 时以明确错误暴露（DLL 缺失/版本不配套）。
-        // 注意：init_from 返回 Result<EnvironmentBuilder, LoadDynamicError>，
-        // 必须先解包才能链式 with_name/commit；DLL 缺失在此即报错，
-        // 比延迟到 create_session 更早、信息更明确。
+        // ort rc.10 源码（environment.rs）确认：
+        //   init_from(path: impl ToString) -> EnvironmentBuilder  ← 直接返回，非 Result
+        //   init() -> EnvironmentBuilder
+        //   EnvironmentBuilder::commit(self) -> Result<bool>
+        // commit 返回 Err 表示环境已初始化（进程全局），忽略即可；
+        // DLL 缺失/版本不配套会在 create_session 时以明确错误暴露。
         if let Some(dylib) = resolve_ort_dylib() {
-            let builder = ort::init_from(dylib.to_string_lossy().as_ref()).map_err(|e| {
-                HseError::EngineNotReady(format!(
-                    "加载 onnxruntime.dll 失败（{}）: {e}（需 ONNX Runtime 1.22.x，与 ort 2.0.0-rc.10 配套）",
-                    dylib.display()
-                ))
-            })?;
-            let _ = builder.with_name("hse-onnx").commit();
+            let _ = ort::init_from(dylib.to_string_lossy().as_ref())
+                .with_name("hse-onnx")
+                .commit();
         } else {
             let _ = ort::init().with_name("hse-onnx").commit();
         }
@@ -559,12 +558,10 @@ impl Recognizer for OnnxRecognizer {
             return Ok(vec![CellText { row: 1, col: 1, text: String::new(), confidence: None }]);
         }
         let (text, conf) = self.recognize_gray(img.as_raw(), w, h)?;
-        Ok(vec![CellText {
-            row: 1,
-            col: 1,
-            text,
-            confidence: if text.is_empty() { None } else { Some(conf.clamp(0.0, 1.0)) },
-        }])
+        // 先算 confidence 再 move text：否则 text 被移入结构体后
+        // 同一表达式里再借用判空会触发 E0382（borrow of moved value）。
+        let confidence = if text.is_empty() { None } else { Some(conf.clamp(0.0, 1.0)) };
+        Ok(vec![CellText { row: 1, col: 1, text, confidence }])
     }
 }
 
