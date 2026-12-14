@@ -1,0 +1,261 @@
+//! manifest.json 状态机（FR-INT-01 / FR-INT-03 / FR-DC-02）。
+//! 阶段状态: pending / running / done / failed / skipped；每次变更立即落盘，支持断点续跑。
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::Result;
+use crate::timeutil;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Stage {
+    M0,
+    M1,
+    M2,
+    M3,
+    M4,
+    M5,
+    M6,
+}
+
+impl Stage {
+    pub const ALL: [Stage; 7] = [Self::M0, Self::M1, Self::M2, Self::M3, Self::M4, Self::M5, Self::M6];
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::M0 => "M0", Self::M1 => "M1", Self::M2 => "M2", Self::M3 => "M3",
+            Self::M4 => "M4", Self::M5 => "M5", Self::M6 => "M6",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StageStatus {
+    Pending,
+    Running,
+    Done,
+    Failed,
+    Skipped,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StageState {
+    pub status: StageStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ts: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl Default for StageState {
+    fn default() -> Self {
+        Self { status: StageStatus::Pending, ts: None, output: None, progress: None, elapsed_ms: None, error: None }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Manifest {
+    pub task_id: String,
+    pub video: String,
+    pub status: String,
+    pub stages: BTreeMap<String, StageState>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    /// 影响 M3 及之后产物的配置指纹（如 grid.enabled / runtime）。
+    /// 续跑时不一致则重置 M3–M6，避免复用错误模式的缓存。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_hash: Option<String>,
+    #[serde(skip)]
+    path: PathBuf,
+    #[serde(skip)]
+    stage_start: BTreeMap<String, std::time::Instant>,
+}
+
+impl Manifest {
+    /// 加载已有 manifest（断点续跑）；不存在则新建。
+    pub fn load_or_create(path: &Path, task_id: &str, video: &str) -> Result<Self> {
+        let mut m = if path.is_file() {
+            let text = std::fs::read_to_string(path)?;
+            let mut m: Manifest = serde_json::from_str(&text)?;
+            m.path = path.to_path_buf();
+            m
+        } else {
+            let mut stages = BTreeMap::new();
+            for s in Stage::ALL {
+                stages.insert(s.as_str().to_string(), StageState::default());
+            }
+            Manifest {
+                task_id: task_id.to_string(),
+                video: video.to_string(),
+                status: "pending".into(),
+                stages,
+                warnings: Vec::new(),
+                config_hash: None,
+                path: path.to_path_buf(),
+                stage_start: BTreeMap::new(),
+            }
+        };
+        // 上次异常退出留下的 running 状态重置为 pending，允许续跑
+        for st in m.stages.values_mut() {
+            if st.status == StageStatus::Running {
+                st.status = StageStatus::Pending;
+                st.progress = None;
+            }
+        }
+        m.save()?;
+        Ok(m)
+    }
+
+    pub fn save(&self) -> Result<()> {
+        if let Some(parent) = self.path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let tmp = self.path.with_extension("json.tmp");
+        std::fs::write(&tmp, serde_json::to_string_pretty(self)?)?;
+        std::fs::rename(&tmp, &self.path)?;
+        Ok(())
+    }
+
+    pub fn status_of(&self, stage: Stage) -> StageStatus {
+        self.stages.get(stage.as_str()).map(|s| s.status).unwrap_or(StageStatus::Pending)
+    }
+
+    pub fn is_done(&self, stage: Stage) -> bool {
+        self.status_of(stage) == StageStatus::Done
+    }
+
+    pub fn start(&mut self, stage: Stage) -> Result<()> {
+        let st = self.stages.entry(stage.as_str().to_string()).or_default();
+        st.status = StageStatus::Running;
+        st.ts = Some(timeutil::now_iso8601());
+        st.error = None;
+        self.status = "running".into();
+        self.stage_start.insert(stage.as_str().to_string(), std::time::Instant::now());
+        self.save()
+    }
+
+    pub fn set_progress(&mut self, stage: Stage, progress: f64) -> Result<()> {
+        if let Some(st) = self.stages.get_mut(stage.as_str()) {
+            st.progress = Some(progress.clamp(0.0, 1.0));
+        }
+        self.save()
+    }
+
+    pub fn finish(&mut self, stage: Stage, output: &str) -> Result<()> {
+        let elapsed = self.stage_start.remove(stage.as_str()).map(|i| i.elapsed().as_millis() as u64);
+        let st = self.stages.entry(stage.as_str().to_string()).or_default();
+        st.status = StageStatus::Done;
+        st.progress = Some(1.0);
+        st.output = Some(output.to_string());
+        st.elapsed_ms = elapsed;
+        self.save()
+    }
+
+    pub fn fail(&mut self, stage: Stage, err: &str) -> Result<()> {
+        let elapsed = self.stage_start.remove(stage.as_str()).map(|i| i.elapsed().as_millis() as u64);
+        let st = self.stages.entry(stage.as_str().to_string()).or_default();
+        st.status = StageStatus::Failed;
+        st.error = Some(err.to_string());
+        st.elapsed_ms = elapsed;
+        self.status = "failed".into();
+        self.save()
+    }
+
+    pub fn skip(&mut self, stage: Stage, reason: &str) -> Result<()> {
+        let st = self.stages.entry(stage.as_str().to_string()).or_default();
+        st.status = StageStatus::Skipped;
+        st.error = Some(reason.to_string());
+        self.save()
+    }
+
+    pub fn complete(&mut self) -> Result<()> {
+        self.status = "done".into();
+        self.save()
+    }
+
+    /// 校验配置指纹：首次记录；不一致时重置 M3–M6 为 pending 并更新指纹。
+    /// 返回是否发生了重置。
+    pub fn check_config_hash(&mut self, hash: &str) -> Result<bool> {
+        match &self.config_hash {
+            Some(h) if h == hash => Ok(false),
+            Some(_) => {
+                for s in [Stage::M3, Stage::M4, Stage::M5, Stage::M6] {
+                    let st = self.stages.entry(s.as_str().to_string()).or_default();
+                    st.status = StageStatus::Pending;
+                    st.progress = None;
+                    st.output = None;
+                    st.error = None;
+                    st.elapsed_ms = None;
+                }
+                self.config_hash = Some(hash.to_string());
+                self.status = "pending".into();
+                self.save()?;
+                Ok(true)
+            }
+            None => {
+                self.config_hash = Some(hash.to_string());
+                self.save()?;
+                Ok(false)
+            }
+        }
+    }
+
+    pub fn warn(&mut self, msg: impl Into<String>) -> Result<()> {
+        let msg = msg.into();
+        tracing::warn!("{msg}");
+        if !self.warnings.contains(&msg) {
+            self.warnings.push(msg);
+        }
+        self.save()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_hash_reset() {
+        let dir = std::env::temp_dir().join(format!("hse_hash_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("manifest.json");
+        let mut m = Manifest::load_or_create(&p, "t1", "a.mp4").unwrap();
+        assert!(!m.check_config_hash("grid=on;rt=openai").unwrap()); // 首次记录
+        m.start(Stage::M3).unwrap();
+        m.finish(Stage::M3, "grids/grids.json").unwrap();
+        m.start(Stage::M4).unwrap();
+        m.finish(Stage::M4, "recognition/results.json").unwrap();
+        assert!(!m.check_config_hash("grid=on;rt=openai").unwrap()); // 一致不动
+        assert!(m.check_config_hash("grid=off;rt=onnx").unwrap()); // 失配重置
+        assert_eq!(m.status_of(Stage::M3), StageStatus::Pending);
+        assert_eq!(m.status_of(Stage::M4), StageStatus::Pending);
+        assert!(!m.check_config_hash("grid=off;rt=onnx").unwrap());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn lifecycle_and_resume() {
+        let dir = std::env::temp_dir().join(format!("hse_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("manifest.json");
+        let mut m = Manifest::load_or_create(&p, "t1", "a.mp4").unwrap();
+        m.start(Stage::M0).unwrap();
+        m.finish(Stage::M0, "video.meta.json").unwrap();
+        m.start(Stage::M1).unwrap();
+        drop(m);
+        let m2 = Manifest::load_or_create(&p, "t1", "a.mp4").unwrap();
+        assert!(m2.is_done(Stage::M0));
+        assert_eq!(m2.status_of(Stage::M1), StageStatus::Pending);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}

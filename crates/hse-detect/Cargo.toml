@@ -1,0 +1,11 @@
+[package]
+name = "hse-detect"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+hse-core.workspace = true
+hse-video.workspace = true
+tracing.workspace = true
+image.workspace = true

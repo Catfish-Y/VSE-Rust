@@ -1,0 +1,56 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/hse-core",
+    "crates/hse-video",
+    "crates/hse-detect",
+    "crates/hse-strip",
+    "crates/hse-grid",
+    "crates/hse-recognize",
+    "crates/hse-post",
+    "crates/hse-output",
+    "crates/hse-cli",
+    "crates/hse-api",
+    "app/src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+repository = "https://github.com/Catfish-Y/VSE-Rust"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+clap = { version = "4", features = ["derive"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "blocking"] }
+base64 = "0.22"
+regex = "1"
+strsim = "0.11"
+axum = "0.8"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "signal"] }
+uuid = { version = "1", features = ["v4"] }
+# ONNX Runtime 绑定（M-C1）。load-dynamic：运行时加载 onnxruntime.dll
+# （随包分发 / HSE_ORT_DYLIB_PATH），CI 无需下载 import lib。
+# 若改静态链接：去掉 load-dynamic 并在构建环境设 ORT_LIB_LOCATION。
+ort = { version = "2.0.0-rc.10", default-features = false, features = ["load-dynamic"] }
+
+hse-core = { path = "crates/hse-core" }
+hse-video = { path = "crates/hse-video" }
+hse-detect = { path = "crates/hse-detect" }
+hse-strip = { path = "crates/hse-strip" }
+hse-grid = { path = "crates/hse-grid" }
+hse-recognize = { path = "crates/hse-recognize" }
+hse-post = { path = "crates/hse-post" }
+hse-output = { path = "crates/hse-output" }
+hse-api = { path = "crates/hse-api" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

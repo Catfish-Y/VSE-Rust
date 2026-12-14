@@ -1,0 +1,250 @@
+//! M0→M6 编排状态机：断点续跑、软字幕短路、无字幕告警、异常降级。
+
+use std::path::Path;
+
+use hse_core::config::{Config, Roi};
+use hse_core::contract::{FinalSubtitles, GridSet, RecognitionResult, StripSet, VideoMeta};
+use hse_core::error::{HseError, Result};
+use hse_core::manifest::{Manifest, Stage};
+use hse_core::timeutil;
+use hse_core::workdir::WorkDir;
+
+pub fn run(cfg: &Config, wd: &WorkDir) -> Result<String> {
+    // runtime=onnx：OCR 逐条带识别，强制关闭网格拼图（已确认决策）。
+    // 网格拼图对 VLM 有收益，对 det+rec OCR 无收益且切分引入误差。
+    let mut cfg = cfg.clone();
+    if cfg.recognition.runtime == "onnx" && cfg.grid.enabled {
+        tracing::info!("runtime=onnx：自动切换为逐条带模式（grid.enabled=false）");
+        cfg.grid.enabled = false;
+    }
+    let cfg = &cfg;
+
+    let video = Path::new(&cfg.video);
+    let task_id = format!("hse-{}", timeutil::now_iso8601().replace([':', '-'], "").replace('T', "-").replace('Z', ""));
+    let mut mf = Manifest::load_or_create(&wd.manifest(), &task_id, &cfg.video)?;
+
+    // 配置指纹：影响 M3+ 产物的关键项变化时重置 M3–M6 缓存
+    let hash = format!(
+        "grid={};rt={};rows={};cols={};size={}",
+        cfg.grid.enabled, cfg.recognition.runtime,
+        cfg.grid.max_rows, cfg.grid.max_cols, cfg.grid.target_size,
+    );
+    if mf.check_config_hash(&hash)? {
+        mf.warn("识别/网格配置变化，已重置 M3–M6 缓存重新执行")?;
+    }
+
+    // ---- M0 预检 ----
+    let meta: VideoMeta = if mf.is_done(Stage::M0) && wd.video_meta().is_file() {
+        wd.load_json(&wd.video_meta())?
+    } else {
+        mf.start(Stage::M0)?;
+        let m = hse_video::probe_video(video).map_err(|e| { let _ = mf.fail(Stage::M0, &e.to_string()); e })?;
+        wd.save_json(&wd.video_meta(), &m)?;
+        // 探测帧 + ROI 候选
+        let probes = hse_video::decode::extract_probe_frames_sized(
+            video, m.duration, 16, cfg.detection.probe_frame_width, &wd.probe_frames(),
+            Some((m.width, m.height)),
+        ).map_err(|e| { let _ = mf.fail(Stage::M0, &e.to_string()); e })?;
+        let gray: Vec<_> = probes.iter().map(|(_, g, _)| g.clone()).collect();
+        let scale = m.width as f64 / cfg.detection.probe_frame_width as f64;
+        let min_h_probe = (cfg.detection.min_band_height as f64 / scale).ceil().max(2.0) as u32;
+        let candidates = hse_detect::probe_band(&gray, min_h_probe);
+        let scaled: Vec<Roi> = candidates.iter().map(|c| {
+            let r = &c.roi;
+            Roi {
+                x: 0,
+                y: (r.y as f64 * scale) as u32,
+                width: m.width,
+                height: ((r.height as f64 * scale) as u32).max(1),
+            }.pad(cfg.detection.roi_padding, m.width, m.height)
+        }).collect();
+        wd.save_json(&wd.preflight().join("roi_candidates.json"), &scaled)?;
+        mf.finish(Stage::M0, "video.meta.json")?;
+        m
+    };
+
+    // 软字幕短路（FR-M0-01）
+    if meta.has_soft_sub {
+        let out_srt = wd.output().join("subtitles.srt");
+        hse_video::export_soft_sub(video, 0, &out_srt)?;
+        for s in [Stage::M1, Stage::M2, Stage::M3, Stage::M4, Stage::M5, Stage::M6] {
+            mf.skip(s, "软字幕直接导出")?;
+        }
+        mf.complete()?;
+        return Ok(format!("检测到软字幕轨，已直接导出: {}", out_srt.display()));
+    }
+
+    // 磁盘预检（FR-ERR-08）
+    wd.check_disk_space(meta.duration, cfg.detection.search_fps)?;
+
+    // ---- M1 检测 ----
+    let frames = if mf.is_done(Stage::M1) && wd.frames_json().is_file() {
+        wd.load_json(&wd.frames_json())?
+    } else {
+        mf.start(Stage::M1)?;
+        let roi = resolve_roi(cfg, &meta, wd)?;
+        let roi = match roi {
+            Some(r) => r,
+            None => {
+                // 无候选带：空 SRT + 告警（FR-ERR-03）
+                mf.warn("no_subtitle_detected: 未定位到字幕带")?;
+                let empty = FinalSubtitles { video: cfg.video.clone(), language: cfg.output.language.clone(), subtitles: vec![] };
+                hse_output::write_outputs(&empty, &cfg.output.formats, &cfg.output.encoding, wd)?;
+                for s in [Stage::M1, Stage::M2, Stage::M3, Stage::M4, Stage::M5] { mf.skip(s, "无字幕带")?; }
+                mf.finish(Stage::M6, "output/subtitles.srt")?;
+                mf.complete()?;
+                return Ok("告警: 未检测到字幕带，已输出空 SRT".into());
+            }
+        };
+        // VSF 外挂（FR-M1-01）：配置了且可用则走 VSF，失败降级 native（FR-ERR-02）
+        let out = run_detection(video, &meta, roi, cfg, wd, &mut mf)?;
+        for w in &out.warnings { mf.warn(w.clone())?; }
+        if out.frames.iter().all(|f| !f.has_subtitle) {
+            mf.warn("no_subtitle_detected: ROI 内无字幕帧")?;
+            let empty = FinalSubtitles { video: cfg.video.clone(), language: cfg.output.language.clone(), subtitles: vec![] };
+            hse_output::write_outputs(&empty, &cfg.output.formats, &cfg.output.encoding, wd)?;
+            for s in [Stage::M2, Stage::M3, Stage::M4, Stage::M5] { mf.skip(s, "无字幕帧")?; }
+            mf.finish(Stage::M1, "detection/frames.json")?;
+            mf.finish(Stage::M6, "output/subtitles.srt")?;
+            mf.complete()?;
+            return Ok("告警: ROI 内未检测到字幕，已输出空 SRT".into());
+        }
+        mf.finish(Stage::M1, "detection/frames.json")?;
+        out.frames
+    };
+
+    // ---- M2 条带 ----
+    let strips: StripSet = if mf.is_done(Stage::M2) && wd.strips_json().is_file() {
+        wd.load_json(&wd.strips_json())?
+    } else {
+        mf.start(Stage::M2)?;
+        let (set, stats) = hse_strip::build_strips(
+            &frames, &wd.cleared_images(), &cfg.strip, wd,
+            |p| { let _ = mf.set_progress(Stage::M2, p); },
+        ).map_err(|e| { let _ = mf.fail(Stage::M2, &e.to_string()); e })?;
+        tracing::info!(dedup_ratio = 1.0 - stats.kept_frames as f64 / stats.input_frames.max(1) as f64, "去重统计");
+        mf.finish(Stage::M2, "strips/strips.json")?;
+        set
+    };
+
+    // ---- M3 网格 ----
+    let grids: GridSet = if mf.is_done(Stage::M3) && wd.grids_json().is_file() {
+        wd.load_json(&wd.grids_json())?
+    } else {
+        mf.start(Stage::M3)?;
+        let set = hse_grid::pack_grids(&strips, &wd.root, &cfg.grid, wd)
+            .map_err(|e| { let _ = mf.fail(Stage::M3, &e.to_string()); e })?;
+        mf.finish(Stage::M3, "grids/grids.json")?;
+        set
+    };
+
+    // ---- M4 识别 ----
+    let recognition: RecognitionResult = if mf.is_done(Stage::M4) && wd.results_json().is_file() {
+        wd.load_json(&wd.results_json())?
+    } else {
+        mf.start(Stage::M4)?;
+        let mut engine = hse_recognize::build_recognizer(&cfg.recognition, &wd.logs())
+            .map_err(|e| { let _ = mf.fail(Stage::M4, &e.to_string()); e })?;
+        let result = hse_recognize::recognize_grids(
+            &grids, &cfg.recognition, wd, engine.recognizer.as_mut(),
+            |p| { let _ = mf.set_progress(Stage::M4, p); },
+        ).map_err(|e| { let _ = mf.fail(Stage::M4, &e.to_string()); e })?;
+        let review = result.items.iter().filter(|i| i.review_required).count();
+        if review > 0 { mf.warn(format!("{review} 条字幕标记 review_required"))?; }
+        mf.finish(Stage::M4, "recognition/results.json")?;
+        result
+    };
+
+    // ---- M5 后处理 ----
+    let final_subs = if mf.is_done(Stage::M5) && wd.merged_json().is_file() {
+        wd.load_json(&wd.merged_json())?
+    } else {
+        mf.start(Stage::M5)?;
+        let subs = hse_post::postprocess(&recognition, &strips, &cfg.post, &cfg.video, &cfg.output.language, wd)
+            .map_err(|e| { let _ = mf.fail(Stage::M5, &e.to_string()); e })?;
+        mf.finish(Stage::M5, "post/merged.json")?;
+        subs
+    };
+
+    // ---- M6 输出 ----
+    mf.start(Stage::M6)?;
+    let outputs = hse_output::write_outputs(&final_subs, &cfg.output.formats, &cfg.output.encoding, wd)
+        .map_err(|e| { let _ = mf.fail(Stage::M6, &e.to_string()); e })?;
+    mf.finish(Stage::M6, &outputs.join(", "))?;
+    if final_subs.subtitles.is_empty() {
+        mf.warn("最终字幕为空")?;
+    }
+    mf.complete()?;
+    Ok(format!("完成: {} 条字幕 → {}", final_subs.subtitles.len(), outputs.join(", ")))
+}
+
+/// ROI 决策：用户配置 > M0 候选第一名。
+fn resolve_roi(cfg: &Config, meta: &VideoMeta, wd: &WorkDir) -> Result<Option<Roi>> {
+    if let Some(r) = cfg.detection.roi {
+        return Ok(r.clamp_to(meta.width, meta.height));
+    }
+    let cand_path = wd.preflight().join("roi_candidates.json");
+    if cand_path.is_file() {
+        let cands: Vec<Roi> = wd.load_json(&cand_path)?;
+        return Ok(cands.into_iter().next());
+    }
+    Ok(None)
+}
+
+/// M1 检测：VSF 优先（若配置且存在），失败降级 native（FR-ERR-02）。
+/// 注意：VSF 输出目录结构与 native 不同，当前版本 VSF 路径仅做调用封装与日志，
+/// 产物解析待 M-B2 补齐；为保证下游可用，VSF 失败或缺失时一律走 native。
+fn run_detection(
+    video: &Path,
+    meta: &VideoMeta,
+    roi: Roi,
+    cfg: &Config,
+    wd: &WorkDir,
+    mf: &mut Manifest,
+) -> Result<hse_detect::DetectionOutput> {
+    if cfg.detection.engine == "vsf" {
+        if let Some(vsf) = &cfg.detection.vsf_path {
+            if Path::new(vsf).is_file() {
+                match run_vsf(video, roi, cfg, wd, vsf) {
+                    Ok(()) => {
+                        // TODO(M-B2): 解析 VSF RGBImages/cleared_text_images 产物为 frames.json。
+                        // 当前版本先降级 native 保证流程闭环，VSF 结果仅作对照留存。
+                        mf.warn("VSF 调用成功，但产物解析未实现（M-B2），本次使用 native 结果")?;
+                    }
+                    Err(e) => {
+                        if !cfg.detection.native_fallback { return Err(e); }
+                        mf.warn(format!("VSF 失败，降级 native: {e}"))?;
+                    }
+                }
+            } else if !cfg.detection.native_fallback {
+                return Err(HseError::ConfigInvalid(format!("vsf_path 不存在: {vsf}")));
+            }
+        }
+    }
+    hse_detect::detect_native(video, meta, roi, &cfg.detection, wd, |p| {
+        let _ = mf.set_progress(Stage::M1, p);
+    })
+}
+
+/// VideoSubFinder 命令行封装（FR-M1-01，参数见设计文档 §10.2）。
+fn run_vsf(video: &Path, roi: Roi, cfg: &Config, wd: &WorkDir, vsf: &str) -> Result<()> {
+    let out_dir = wd.detection().join("vsf");
+    std::fs::create_dir_all(&out_dir)?;
+    // /s 参数格式: top bottom left right（像素，VSF 约定）
+    let area = format!("{} {} {} {}", roi.y, roi.bottom(), roi.x, roi.right());
+    let output = std::process::Command::new(vsf)
+        .args(["/c", "/r", "/ccti"])
+        .arg("/i").arg(video)
+        .arg("/s").arg(&area)
+        .arg("/nthr").arg(cfg.detection.cpu_threads.to_string())
+        .arg("/o").arg(&out_dir)
+        .output()
+        .map_err(|e| HseError::external("VideoSubFinder", e.to_string()))?;
+    let log = String::from_utf8_lossy(&output.stdout).to_string()
+        + &String::from_utf8_lossy(&output.stderr);
+    std::fs::write(wd.logs().join("vsf.log"), &log)?;
+    if !output.status.success() {
+        return Err(HseError::external("VideoSubFinder", format!("退出码 {:?}", output.status.code())));
+    }
+    Ok(())
+}

@@ -1,0 +1,36 @@
+[package]
+name = "hse-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+default-run = "hse-desktop"
+
+[lib]
+name = "hse_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "hse-desktop"
+path = "src/main.rs"
+
+[features]
+default = []
+directml = ["hse-cli/directml"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+hse-core.workspace = true
+hse-cli.workspace = true
+hse-video.workspace = true
+hse-detect.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+tauri-plugin-opener = "2"
+uuid.workspace = true
+image.workspace = true
+base64.workspace = true

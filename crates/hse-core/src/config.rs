@@ -1,0 +1,484 @@
+use serde::{Deserialize, Serialize};
+
+use crate::error::{HseError, Result};
+
+/// 主配置，契约见设计文档 §4.1。字段名与文档 JSON 一致（camelCase 处用 rename）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    pub version: String,
+    pub video: String,
+    pub workdir: String,
+    #[serde(default)]
+    pub detection: DetectionConfig,
+    #[serde(default)]
+    pub strip: StripConfig,
+    #[serde(default)]
+    pub grid: GridConfig,
+    pub recognition: RecognitionConfig,
+    #[serde(default)]
+    pub post: PostConfig,
+    #[serde(default)]
+    pub output: OutputConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DetectionConfig {
+    /// native | vsf；vsf 需要 vsf_path 指向用户自备的 VideoSubFinder（GPLv2，不随包分发）
+    #[serde(default = "d_engine")]
+    pub engine: String,
+    #[serde(default)]
+    pub vsf_path: Option<String>,
+    #[serde(default = "d_threads")]
+    pub cpu_threads: usize,
+    #[serde(default = "d_search_fps")]
+    pub search_fps: f64,
+    #[serde(default)]
+    pub roi: Option<Roi>,
+    #[serde(default = "d_true")]
+    pub native_fallback: bool,
+    #[serde(default = "d_roi_padding")]
+    pub roi_padding: u32,
+    #[serde(default = "d_min_band_height")]
+    pub min_band_height: u32,
+    #[serde(default = "d_probe_width")]
+    pub probe_frame_width: u32,
+}
+
+fn d_engine() -> String { "native".into() }
+fn d_threads() -> usize { num_cpus_default() }
+fn d_search_fps() -> f64 { 3.0 }
+fn d_true() -> bool { true }
+fn d_roi_padding() -> u32 { 8 }
+fn d_min_band_height() -> u32 { 24 }
+fn d_probe_width() -> u32 { 960 }
+
+fn num_cpus_default() -> usize {
+    std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4)
+}
+
+impl Default for DetectionConfig {
+    fn default() -> Self {
+        Self {
+            engine: d_engine(),
+            vsf_path: None,
+            cpu_threads: d_threads(),
+            search_fps: d_search_fps(),
+            roi: None,
+            native_fallback: d_true(),
+            roi_padding: d_roi_padding(),
+            min_band_height: d_min_band_height(),
+            probe_frame_width: d_probe_width(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Roi {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl Roi {
+    pub fn right(&self) -> u32 { self.x.saturating_add(self.width) }
+    pub fn bottom(&self) -> u32 { self.y.saturating_add(self.height) }
+
+    /// 裁剪到帧边界内；越界或零面积返回 None。
+    pub fn clamp_to(&self, frame_w: u32, frame_h: u32) -> Option<Roi> {
+        let x = self.x.min(frame_w);
+        let y = self.y.min(frame_h);
+        let r = self.right().min(frame_w);
+        let b = self.bottom().min(frame_h);
+        if r <= x || b <= y { return None; }
+        Some(Roi { x, y, width: r - x, height: b - y })
+    }
+
+    pub fn pad(&self, padding: u32, frame_w: u32, frame_h: u32) -> Roi {
+        let x = self.x.saturating_sub(padding);
+        let y = self.y.saturating_sub(padding);
+        let r = self.right().saturating_add(padding).min(frame_w);
+        let b = self.bottom().saturating_add(padding).min(frame_h);
+        Roi { x, y, width: r.saturating_sub(x), height: b.saturating_sub(y) }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StripConfig {
+    #[serde(default = "s_fps")]
+    pub fps: f64,
+    #[serde(default = "s_phash")]
+    pub phash_threshold: u32,
+    #[serde(default = "s_ssim")]
+    pub ssim_threshold: f64,
+    #[serde(default = "s_cells")]
+    pub cells_per_row: u32,
+    #[serde(default = "s_max_width")]
+    pub max_ocr_image_width: u32,
+}
+
+fn s_fps() -> f64 { 2.0 }
+fn s_phash() -> u32 { 10 }
+fn s_ssim() -> f64 { 0.88 }
+fn s_cells() -> u32 { 6 }
+fn s_max_width() -> u32 { 720 }
+
+impl Default for StripConfig {
+    fn default() -> Self {
+        Self { fps: s_fps(), phash_threshold: s_phash(), ssim_threshold: s_ssim(), cells_per_row: s_cells(), max_ocr_image_width: s_max_width() }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GridConfig {
+    #[serde(default = "g_true")]
+    pub enabled: bool,
+    #[serde(default = "g_rows")]
+    pub max_rows: u32,
+    #[serde(default = "g_cols")]
+    pub max_cols: u32,
+    #[serde(default = "g_size")]
+    pub target_size: u32,
+}
+
+fn g_true() -> bool { true }
+fn g_rows() -> u32 { 10 }
+fn g_cols() -> u32 { 3 }
+fn g_size() -> u32 { 1500 }
+
+impl Default for GridConfig {
+    fn default() -> Self {
+        Self { enabled: g_true(), max_rows: g_rows(), max_cols: g_cols(), target_size: g_size() }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecognitionConfig {
+    /// glm-ocr | hyocr | pp-ocrv6（runtime=onnx 时对应 PP-OCRv6）
+    #[serde(default = "r_model")]
+    pub model: String,
+    /// llama-server（本地 sidecar）| openai（外部 OpenAI 兼容 API）| onnx（PP-OCRv6 快速档）
+    #[serde(default = "r_runtime")]
+    pub runtime: String,
+    #[serde(default = "r_endpoint")]
+    pub endpoint: String,
+    #[serde(default = "r_mode")]
+    pub service_mode: String,
+    #[serde(default = "r_timeout")]
+    pub timeout_s: u64,
+    #[serde(default = "r_batch")]
+    pub batch_size: u32,
+    #[serde(default = "r_temp")]
+    pub temperature: f64,
+    /// llama-server 可执行文件（runtime=llama-server 时必填）
+    #[serde(default)]
+    pub server_bin: Option<String>,
+    /// GGUF 模型路径（runtime=llama-server 时必填）
+    #[serde(default)]
+    pub model_path: Option<String>,
+    /// 多模态投影 mmproj 路径（VLM 需要）
+    #[serde(default)]
+    pub mmproj_path: Option<String>,
+    /// 备用模型端点（主服务连续失败 3 次后切换，FR-M4-06）
+    #[serde(default)]
+    pub fallback_endpoint: Option<String>,
+    #[serde(default = "r_conf")]
+    pub review_confidence_threshold: f64,
+    /// ONNX PP-OCRv6 引擎配置（runtime=onnx 时生效）
+    #[serde(default)]
+    pub onnx: OnnxConfig,
+}
+
+/// ONNX PP-OCRv6 快速档配置（M-C1）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OnnxConfig {
+    /// 模型根目录（含 PP-OCRv6_{tier}_{det,rec}_onnx 子目录）。
+    /// 缺省解析顺序：HSE_ONNX_MODEL_DIR 环境变量 > exe 同目录 models/
+    #[serde(default)]
+    pub model_dir: Option<String>,
+    /// 检测模型档位：tiny | small | medium
+    #[serde(default = "o_tier")]
+    pub det_tier: String,
+    /// 识别模型档位：tiny | small | medium（可与 det 混搭）
+    #[serde(default = "o_tier")]
+    pub rec_tier: String,
+    /// rec 批大小（同批内动态宽补齐）
+    #[serde(default = "o_batch")]
+    pub rec_batch: usize,
+    /// 请求 DirectML GPU 加速（需构建时启用 directml feature；
+    /// 不可用时自动回退 CPU，仅告警不失败）
+    #[serde(default)]
+    pub use_dml: bool,
+}
+
+fn o_tier() -> String { "small".into() }
+fn o_batch() -> usize { 8 }
+
+impl Default for OnnxConfig {
+    fn default() -> Self {
+        Self { model_dir: None, det_tier: o_tier(), rec_tier: o_tier(), rec_batch: o_batch(), use_dml: false }
+    }
+}
+
+fn r_model() -> String { "glm-ocr".into() }
+// 默认 onnx：随包 PP-OCRv6 模型开箱即用（与 GUI 一致）；
+// VLM 质量档通过 runtime=llama-server/openai 显式切换。
+fn r_runtime() -> String { "onnx".into() }
+fn r_endpoint() -> String { "http://127.0.0.1:8080/v1/chat/completions".into() }
+fn r_mode() -> String { "resident".into() }
+fn r_timeout() -> u64 { 120 }
+fn r_batch() -> u32 { 1 }
+fn r_temp() -> f64 { 0.2 }
+fn r_conf() -> f64 { 0.7 }
+
+impl Default for RecognitionConfig {
+    fn default() -> Self {
+        Self {
+            model: r_model(), runtime: r_runtime(), endpoint: r_endpoint(),
+            service_mode: r_mode(), timeout_s: r_timeout(), batch_size: r_batch(),
+            temperature: r_temp(), server_bin: None, model_path: None,
+            mmproj_path: None, fallback_endpoint: None,
+            review_confidence_threshold: r_conf(),
+            onnx: OnnxConfig::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PostConfig {
+    #[serde(default = "p_sim")]
+    pub merge_similarity: f64,
+    #[serde(default = "p_gap")]
+    pub min_gap_s: f64,
+    #[serde(default)]
+    pub typo_map: Option<String>,
+    #[serde(default)]
+    pub script_path: Option<String>,
+    #[serde(default = "p_true")]
+    pub normalize_punctuation: bool,
+}
+
+fn p_sim() -> f64 { 0.85 }
+fn p_gap() -> f64 { 0.3 }
+fn p_true() -> bool { true }
+
+impl Default for PostConfig {
+    fn default() -> Self {
+        Self { merge_similarity: p_sim(), min_gap_s: p_gap(), typo_map: None, script_path: None, normalize_punctuation: p_true() }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OutputConfig {
+    #[serde(default = "o_formats")]
+    pub formats: Vec<String>,
+    #[serde(default = "o_enc")]
+    pub encoding: String,
+    #[serde(default = "o_lang")]
+    pub language: String,
+}
+
+fn o_formats() -> Vec<String> { vec!["srt".into(), "json".into()] }
+fn o_enc() -> String { "utf-8-sig".into() }
+fn o_lang() -> String { "zh".into() }
+
+impl Default for OutputConfig {
+    fn default() -> Self {
+        Self { formats: o_formats(), encoding: o_enc(), language: o_lang() }
+    }
+}
+
+impl Config {
+    pub fn load(path: &std::path::Path) -> Result<Self> {
+        let text = std::fs::read_to_string(path)?;
+        let mut cfg: Config = serde_json::from_str(&text)?;
+        cfg.apply_env_overrides();
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// 环境变量覆盖（FR-INT-02）：HSE_VLM_ENDPOINT / HSE_VLM_RUNTIME / HSE_VIDEO
+    pub fn apply_env_overrides(&mut self) {
+        if let Ok(v) = std::env::var("HSE_VLM_ENDPOINT") { self.recognition.endpoint = v; }
+        if let Ok(v) = std::env::var("HSE_VLM_RUNTIME") { self.recognition.runtime = v; }
+        if let Ok(v) = std::env::var("HSE_VIDEO") { self.video = v; }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        let bad = |msg: &str| HseError::ConfigInvalid(msg.to_string());
+        if self.video.trim().is_empty() { return Err(bad("video 不能为空")); }
+        if self.workdir.trim().is_empty() { return Err(bad("workdir 不能为空")); }
+        if !std::path::Path::new(&self.video).is_file() {
+            return Err(bad(&format!("视频文件不存在: {}", self.video)));
+        }
+        if self.detection.search_fps <= 0.0 || self.detection.search_fps > 30.0 {
+            return Err(bad("detection.search_fps 应在 (0, 30]"));
+        }
+        if self.strip.fps <= 0.0 || self.strip.fps > 30.0 {
+            return Err(bad("strip.fps 应在 (0, 30]"));
+        }
+        if self.strip.cells_per_row == 0 {
+            return Err(bad("strip.cells_per_row 必须 > 0"));
+        }
+        if self.grid.target_size < 64 {
+            return Err(bad("grid.target_size 必须 ≥ 64"));
+        }
+        if self.detection.min_band_height == 0 {
+            return Err(bad("detection.min_band_height 必须 > 0"));
+        }
+        if self.detection.probe_frame_width < 64 {
+            return Err(bad("detection.probe_frame_width 必须 ≥ 64"));
+        }
+        if !(0.0..=1.0).contains(&self.strip.ssim_threshold) {
+            return Err(bad("strip.ssim_threshold 应在 [0, 1]"));
+        }
+        if self.grid.max_rows == 0 || self.grid.max_cols == 0 {
+            return Err(bad("grid.max_rows / max_cols 必须 > 0"));
+        }
+        if !(0.0..=2.0).contains(&self.recognition.temperature) {
+            return Err(bad("recognition.temperature 应在 [0, 2]"));
+        }
+        match self.recognition.runtime.as_str() {
+            "openai" => {
+                if !self.recognition.endpoint.starts_with("http://")
+                    && !self.recognition.endpoint.starts_with("https://")
+                {
+                    return Err(bad("recognition.endpoint 必须是 http(s) URL"));
+                }
+            }
+            "llama-server" => {
+                if self.recognition.server_bin.as_deref().unwrap_or("").is_empty() {
+                    return Err(bad("runtime=llama-server 需要 recognition.server_bin"));
+                }
+                let mp = self.recognition.model_path.as_deref().unwrap_or("");
+                if mp.is_empty() || !std::path::Path::new(mp).is_file() {
+                    return Err(bad("runtime=llama-server 需要有效的 recognition.model_path"));
+                }
+            }
+            "onnx" => {
+                let o = &self.recognition.onnx;
+                for (name, tier) in [("det_tier", &o.det_tier), ("rec_tier", &o.rec_tier)] {
+                    if !matches!(tier.as_str(), "tiny" | "small" | "medium") {
+                        return Err(bad(&format!("recognition.onnx.{name} 必须是 tiny/small/medium: {tier}")));
+                    }
+                }
+                if o.rec_batch == 0 {
+                    return Err(bad("recognition.onnx.rec_batch 必须 > 0"));
+                }
+                if let Some(d) = &o.model_dir {
+                    if !d.trim().is_empty() && !std::path::Path::new(d).is_dir() {
+                        return Err(bad(&format!("recognition.onnx.model_dir 目录不存在: {d}")));
+                    }
+                }
+                // 模型文件/DLL 的存在性在引擎构建时校验（E1008），
+                // 此处不强制，允许 env/exe 目录缺省解析。
+            }
+            other => return Err(bad(&format!("未知 recognition.runtime: {other}"))),
+        }
+        if self.detection.engine == "vsf" {
+            let p = self.detection.vsf_path.as_deref().unwrap_or("");
+            if p.is_empty() || !std::path::Path::new(p).is_file() {
+                if !self.detection.native_fallback {
+                    return Err(bad("engine=vsf 需要有效 vsf_path，或开启 native_fallback"));
+                }
+            }
+        } else if self.detection.engine != "native" {
+            return Err(bad(&format!("未知 detection.engine: {}", self.detection.engine)));
+        }
+        for f in &self.output.formats {
+            if !matches!(f.as_str(), "srt" | "json" | "ass") {
+                return Err(bad(&format!("不支持的输出格式: {f}")));
+            }
+            if f == "ass" {
+                return Err(HseError::EngineNotReady("ASS 输出为二期功能（FR-M6-03）".into()));
+            }
+        }
+        Ok(())
+    }
+
+    /// 默认配置模板（FR-INT-02）
+    pub fn template(video: &str, workdir: &str) -> Self {
+        Self {
+            version: "1.0".into(),
+            video: video.into(),
+            workdir: workdir.into(),
+            detection: DetectionConfig::default(),
+            strip: StripConfig::default(),
+            grid: GridConfig::default(),
+            recognition: RecognitionConfig::default(),
+            post: PostConfig::default(),
+            output: OutputConfig::default(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roi_clamp_and_pad() {
+        let r = Roi { x: 100, y: 900, width: 1920, height: 180 };
+        let c = r.clamp_to(1920, 1080).unwrap();
+        assert_eq!(c.width, 1820);
+        assert!(r.clamp_to(50, 50).is_none());
+        let p = Roi { x: 4, y: 4, width: 10, height: 10 }.pad(8, 100, 100);
+        assert_eq!((p.x, p.y), (0, 0));
+        assert_eq!(p.right(), 22);
+    }
+
+    #[test]
+    fn template_roundtrip() {
+        let cfg = Config::template("a.mp4", "./work");
+        let s = serde_json::to_string(&cfg).unwrap();
+        let back: Config = serde_json::from_str(&s).unwrap();
+        assert_eq!(back.strip.phash_threshold, 10);
+        assert_eq!(back.grid.max_rows, 10);
+    }
+
+    #[test]
+    fn onnx_config_defaults_and_validation() {
+        // validate() 先检查 video 文件存在性，用临时文件触达 onnx 分支
+        let dir = std::env::temp_dir().join(format!("hse_cfg_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let video = dir.join("v.mp4");
+        std::fs::write(&video, b"x").unwrap();
+        let mut cfg = Config::template(&video.to_string_lossy(), &dir.to_string_lossy());
+        cfg.recognition.runtime = "onnx".into();
+        // 档位非法 → E1003
+        cfg.recognition.onnx.det_tier = "huge".into();
+        assert!(matches!(cfg.validate().unwrap_err(), HseError::ConfigInvalid(_)));
+        cfg.recognition.onnx.det_tier = "small".into();
+        // rec_batch=0 → E1003
+        cfg.recognition.onnx.rec_batch = 0;
+        assert!(matches!(cfg.validate().unwrap_err(), HseError::ConfigInvalid(_)));
+        cfg.recognition.onnx.rec_batch = 8;
+        // model_dir 不存在 → E1003
+        cfg.recognition.onnx.model_dir = Some(dir.join("nope").to_string_lossy().into_owned());
+        assert!(matches!(cfg.validate().unwrap_err(), HseError::ConfigInvalid(_)));
+        // 合法配置通过（模型文件存在性留给引擎构建时校验）
+        cfg.recognition.onnx.model_dir = None;
+        assert!(cfg.validate().is_ok());
+        // 默认值与序列化往返
+        let d = OnnxConfig::default();
+        assert_eq!((d.det_tier.as_str(), d.rec_tier.as_str(), d.rec_batch, d.use_dml), ("small", "small", 8, false));
+        let s = serde_json::to_string(&cfg).unwrap();
+        let back: Config = serde_json::from_str(&s).unwrap();
+        assert_eq!(back.recognition.onnx.rec_tier, "small");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn unknown_field_rejected() {
+        let s = r#"{"version":"1.0","video":"a.mp4","workdir":"w","recognition":{},"typo":1}"#;
+        assert!(serde_json::from_str::<Config>(s).is_err());
+    }
+}

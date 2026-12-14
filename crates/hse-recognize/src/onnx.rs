@@ -1,0 +1,778 @@
+//! ONNX PP-OCRv6 快速档引擎（M-C1）。
+//!
+//! 移植蓝本：VSE `backend/tools/onnx_ocr.py`（PaddleX processor 内联版）。
+//! - det: DBNet 概率图 → 阈值二值化 → 轮廓 → 最小外接矩形 → unclip 扩张
+//!   （阈值等参数逐档不同，从模型自带 inference.yml 读取，见 DetParams）；
+//! - rec: 四点透视矫正裁剪 → (3,48,W) 动态宽张量 → CTC 贪心解码；
+//! - 几何算法全部纯 Rust（geom.rs / imgops.rs），零 C/C++ 依赖；
+//! - 推理经 `ort`（ONNX Runtime）。默认 load-dynamic：运行时从 exe 同目录
+//!   加载 onnxruntime.dll（随包分发），CI 无需下载 import lib。
+//!   若需静态链接（发布包免 DLL），构建时设 ORT_LIB_LOCATION 并改
+//!   workspace 依赖去掉 load-dynamic feature 即可，代码无需改动。
+//! - EP 策略：CPU 先行；`directml` feature 打开后优先 DML、失败回退 CPU。
+//!
+//! 接入形态（已确认决策）：runtime=onnx 时流水线强制逐条带（1x1）模式，
+//! 本引擎对每条条带独立 det+rec，多行文本按阅读顺序（上→下、左→右）拼接。
+
+use std::path::{Path, PathBuf};
+
+use hse_core::config::OnnxConfig;
+use hse_core::contract::CellText;
+use hse_core::error::{HseError, Result};
+
+use crate::Recognizer;
+use crate::{dict, geom, imgops};
+
+// ---- DB / rec 参数 ----
+// 注意：det 的 thresh/box_thresh/unclip_ratio/max_candidates/resize_long
+// **随模型版本与档位变化**，必须从模型自带 inference.yml 读取，不能硬编码，
+// 否则换档位/换源会显著掉召回与精度。实测（ModelScope 官方 ONNX 源）：
+//   tiny   0.2 / 0.4  / 1.4 / 3000 / DetResizeForTest=null
+//   small  0.2 / 0.45 / 1.4 / 3000 / null
+//   medium 0.2 / 0.45 / 1.4 / 3000 / null
+// 而 bcebos/VSE 旧版 small 为 0.3 / 0.6 / 1.5 / 1000 / resize_long=960，
+// 且其 rec 字典长度 18385 ≠ ModelScope 版 18710 —— onnx 与 yml 必须同源。
+const DET_MIN_SIZE: f64 = 3.0;
+const REC_IMG_H: usize = 48;
+const REC_IMG_W: usize = 320;
+const REC_MAX_W: usize = 3200;
+
+/// det 预处理/后处理参数（来源：模型目录 inference.yml）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DetParams {
+    pub thresh: f32,
+    pub box_thresh: f64,
+    pub unclip_ratio: f64,
+    pub max_candidates: usize,
+    /// DetResizeForTest.resize_long；None = PaddleOCR 默认
+    /// （limit_side_len=736, limit_type=min，就近取 32 倍）。
+    /// 采用 ModelScope 官方 ONNX 源后，tiny/small/medium 三档**均为 None**，
+    /// 故此分支是主路径（已由 CI 三档冒烟覆盖）。
+    pub resize_long: Option<u32>,
+}
+
+impl Default for DetParams {
+    /// small 档实测值，同时作为解析失败时的安全兜底。
+    fn default() -> Self {
+        Self { thresh: 0.3, box_thresh: 0.6, unclip_ratio: 1.5, max_candidates: 1000, resize_long: Some(960) }
+    }
+}
+
+impl DetParams {
+    /// 从 inference.yml 文本解析 det 参数。缺项保留默认值。
+    /// 只识别 PostProcess 段与 DetResizeForTest.resize_long，不引入 YAML 依赖。
+    pub fn from_yml(yml: &str) -> Self {
+        let mut p = Self::default();
+        let mut in_post = false;
+        for line in yml.lines() {
+            let l = line.trim_end_matches(|c| c == '\r' || c == '\n');
+            let t = l.trim();
+            // 列表项键名可能带 "- " 前缀
+            let key = t.trim_start_matches("- ").trim();
+            // 见到 DetResizeForTest 算子：先按 null 处理（tiny/medium 档），
+            // 若其下显式给出 resize_long 再由下面的分支覆盖为 Some。
+            // 整个 yml 都没有该算子时，保留默认 Some(960) 作安全兜底。
+            if key.starts_with("DetResizeForTest") {
+                p.resize_long = None;
+                continue;
+            }
+            if let Some(v) = key.strip_prefix("resize_long:") {
+                if let Ok(n) = v.trim().parse::<u32>() {
+                    p.resize_long = Some(n);
+                }
+                continue;
+            }
+            // 顶级键切换段落
+            if !l.starts_with(' ') && !t.is_empty() {
+                in_post = t.starts_with("PostProcess:");
+                continue;
+            }
+            if !in_post { continue; }
+            let Some((k, v)) = t.split_once(':') else { continue };
+            let v = v.trim();
+            match k.trim() {
+                "thresh" => { if let Ok(x) = v.parse::<f32>() { p.thresh = x; } }
+                "box_thresh" => { if let Ok(x) = v.parse::<f64>() { p.box_thresh = x; } }
+                "unclip_ratio" => { if let Ok(x) = v.parse::<f64>() { p.unclip_ratio = x; } }
+                "max_candidates" => { if let Ok(x) = v.parse::<usize>() { p.max_candidates = x; } }
+                _ => {}
+            }
+        }
+        p
+    }
+
+    /// 读取模型目录内的 inference.yml；文件缺失/不可读时返回默认值并告警。
+    pub fn load(det_dir: &Path) -> Self {
+        let path = det_dir.join("inference.yml");
+        match std::fs::read_to_string(&path) {
+            Ok(text) => {
+                let p = Self::from_yml(&text);
+                tracing::info!(
+                    thresh = p.thresh, box_thresh = p.box_thresh,
+                    unclip = p.unclip_ratio, max_cand = p.max_candidates,
+                    resize_long = ?p.resize_long, "det 参数已从 inference.yml 载入"
+                );
+                p
+            }
+            Err(e) => {
+                tracing::warn!(path = %path.display(), error = %e, "det inference.yml 不可读，使用 small 档默认参数");
+                Self::default()
+            }
+        }
+    }
+}
+
+/// ONNX 运行时 DLL 解析：HSE_ORT_DYLIB_PATH > ORT_DYLIB_PATH（ort 官方
+/// 约定，CI 冒烟测试用）> exe 同目录 > 系统默认搜索。
+/// 注意：DLL 版本必须与 ort crate 配套（rc.10 ↔ ONNX Runtime 1.22.x），
+/// 版本不符时 ort 会在加载期报明确错误。
+pub fn resolve_ort_dylib() -> Option<PathBuf> {
+    for key in ["HSE_ORT_DYLIB_PATH", "ORT_DYLIB_PATH"] {
+        if let Ok(p) = std::env::var(key) {
+            if !p.is_empty() {
+                return Some(PathBuf::from(p));
+            }
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let cand = dir.join("onnxruntime.dll");
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+/// 模型目录解析：cfg.model_dir > HSE_ONNX_MODEL_DIR > exe 同目录 models/。
+pub fn resolve_model_dir(cfg: &OnnxConfig) -> PathBuf {
+    if let Some(d) = &cfg.model_dir {
+        if !d.trim().is_empty() {
+            return PathBuf::from(d);
+        }
+    }
+    if let Ok(d) = std::env::var("HSE_ONNX_MODEL_DIR") {
+        if !d.is_empty() {
+            return PathBuf::from(d);
+        }
+    }
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("models")))
+        .unwrap_or_else(|| PathBuf::from("models"))
+}
+
+/// 档位目录名（det/rec 独立分档，可混搭）。
+pub fn model_subdir(kind: &str, tier: &str) -> String {
+    format!("PP-OCRv6_{tier}_{kind}_onnx")
+}
+
+// =====================================================================
+// 纯算法部分（不依赖 ort，可直接单测）
+// =====================================================================
+
+/// det 缩放尺寸（按模型 inference.yml 的 DetResizeForTest 语义）：
+/// - `Some(L)`（small 档 `resize_long: 960`）：ratio = L / max(h,w)，**可放大**，
+///   宽高向上取 128 倍数；
+/// - `None`（tiny/medium 档 `DetResizeForTest: null`）：PaddleOCR 默认
+///   limit_side_len=736 / limit_type=min（短边不足则放大到 736），
+///   宽高就近取 32 倍数。此分支依据公开实现推导，未用真实 tiny/medium 实测。
+pub fn det_resize_dims_with(src_w: u32, src_h: u32, resize_long: Option<u32>) -> (u32, u32) {
+    let (w, h) = (src_w.max(1), src_h.max(1));
+    match resize_long {
+        Some(limit) => {
+            let ratio = limit.max(32) as f64 / w.max(h) as f64;
+            let rw = ((w as f64 * ratio) as u32).max(1);
+            let rh = ((h as f64 * ratio) as u32).max(1);
+            let up128 = |v: u32| ((v + 127) / 128) * 128;
+            (up128(rw).max(128), up128(rh).max(128))
+        }
+        None => {
+            let limit = 736.0f64;
+            let short = w.min(h) as f64;
+            let ratio = if short < limit { limit / short } else { 1.0 };
+            let near32 = |v: f64| (((v / 32.0).round() as u32) * 32).max(32);
+            (near32(w as f64 * ratio), near32(h as f64 * ratio))
+        }
+    }
+}
+
+/// det 缩放尺寸（small 档：长边 960、向上取 128 倍）。
+pub fn det_resize_dims(src_w: u32, src_h: u32) -> (u32, u32) {
+    det_resize_dims_with(src_w, src_h, Some(960))
+}
+
+/// det 输入像素上限：字幕条带极细长（如 720x60），在 `resize_long=None`
+/// 分支会被放大到 8832x736（≈650 万像素），推理耗时与内存不可接受。
+/// 超限时按面积等比回缩，并对齐到该分支的倍数要求。
+const DET_MAX_PIXELS: usize = 4_200_000;
+
+/// 带上限保护的 det 缩放尺寸（引擎实际使用）。
+pub fn det_resize_dims_capped(src_w: u32, src_h: u32, resize_long: Option<u32>) -> (u32, u32) {
+    let (w, h) = det_resize_dims_with(src_w, src_h, resize_long);
+    let px = (w as usize) * (h as usize);
+    if px <= DET_MAX_PIXELS {
+        return (w, h);
+    }
+    let scale = (DET_MAX_PIXELS as f64 / px as f64).sqrt();
+    let align = if resize_long.is_some() { 128 } else { 32 };
+    let shrink = |v: u32| {
+        let x = ((v as f64 * scale) / align as f64).floor() as u32;
+        (x.max(1)) * align
+    };
+    let (nw, nh) = (shrink(w), shrink(h));
+    tracing::debug!(from = %format!("{w}x{h}"), to = %format!("{nw}x{nh}"), "det 输入超像素上限，已等比回缩");
+    (nw, nh)
+}
+
+/// DB `_box_score_fast`：四点框内概率均值。
+pub fn box_score_fast(pred: &[f32], w: usize, h: usize, quad: &[geom::Pt; 4]) -> f64 {
+    if w == 0 || h == 0 { return 0.0; }
+    let xmin = quad.iter().map(|p| p.0).fold(f64::INFINITY, f64::min).floor().max(0.0);
+    let xmax = quad.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max).ceil().min(w as f64 - 1.0);
+    let ymin = quad.iter().map(|p| p.1).fold(f64::INFINITY, f64::min).floor().max(0.0);
+    let ymax = quad.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max).ceil().min(h as f64 - 1.0);
+    if xmax < xmin || ymax < ymin || xmin >= w as f64 || ymin >= h as f64 { return 0.0; }
+    let (xmin, xmax, ymin, ymax) = (xmin as usize, xmax as usize, ymin as usize, ymax as usize);
+    let bw = xmax - xmin + 1;
+    let bh = ymax - ymin + 1;
+    let local: [geom::Pt; 4] = [
+        (quad[0].0 - xmin as f64, quad[0].1 - ymin as f64),
+        (quad[1].0 - xmin as f64, quad[1].1 - ymin as f64),
+        (quad[2].0 - xmin as f64, quad[2].1 - ymin as f64),
+        (quad[3].0 - xmin as f64, quad[3].1 - ymin as f64),
+    ];
+    let mut mask = vec![0u8; bw * bh];
+    geom::fill_polygon(&mut mask, bw, bh, &local);
+    let mut sum = 0.0f64;
+    let mut n = 0usize;
+    for y in 0..bh {
+        for x in 0..bw {
+            if mask[y * bw + x] != 0 {
+                sum += pred[(ymin + y) * w + xmin + x] as f64;
+                n += 1;
+            }
+        }
+    }
+    if n == 0 { 0.0 } else { sum / n as f64 }
+}
+
+/// DB 后处理：概率图 → 文本框列表（四点，源图坐标系，已 clip）。
+/// `pred` 为模型输出概率图 (ph, pw)；src_w/src_h 为原图尺寸。
+pub fn db_postprocess(
+    pred: &[f32],
+    pw: usize,
+    ph: usize,
+    src_w: u32,
+    src_h: u32,
+    p: &DetParams,
+) -> Vec<([geom::Pt; 4], f64)> {
+    debug_assert_eq!(pred.len(), pw * ph);
+    let bitmap: Vec<u8> = pred.iter().map(|&v| if v > p.thresh { 1 } else { 0 }).collect();
+    let scale_w = src_w as f64 / pw as f64;
+    let scale_h = src_h as f64 / ph as f64;
+
+    let mut contours = geom::find_contours(&bitmap, pw, ph);
+    // 与 PaddleX 一致：按轮廓点数降序取前 max_candidates（大框优先）
+    contours.sort_by_key(|c| std::cmp::Reverse(c.len()));
+    let mut out = Vec::new();
+    for contour in contours.iter().take(p.max_candidates) {
+        let (quad, sside) = geom::mini_boxes(contour);
+        if sside < DET_MIN_SIZE || quad.len() != 4 { continue; }
+        let q: [geom::Pt; 4] = [quad[0], quad[1], quad[2], quad[3]];
+        let score = box_score_fast(pred, pw, ph, &q);
+        if score < p.box_thresh { continue; }
+
+        // unclip 扩张
+        let area = geom::polygon_area(&quad);
+        let length = geom::polygon_perimeter(&quad);
+        let expanded = if length > 1e-9 {
+            let distance = area * p.unclip_ratio / length;
+            geom::offset_convex_polygon(&quad, distance)
+        } else {
+            quad.clone()
+        };
+        let (quad2, sside2) = geom::mini_boxes(&expanded);
+        if sside2 < DET_MIN_SIZE + 2.0 || quad2.len() != 4 { continue; }
+
+        let clip = |v: f64, max: u32| (v.round().clamp(0.0, max as f64)) as f64;
+        let boxed: [geom::Pt; 4] = [
+            (clip(quad2[0].0 * scale_w, src_w), clip(quad2[0].1 * scale_h, src_h)),
+            (clip(quad2[1].0 * scale_w, src_w), clip(quad2[1].1 * scale_h, src_h)),
+            (clip(quad2[2].0 * scale_w, src_w), clip(quad2[2].1 * scale_h, src_h)),
+            (clip(quad2[3].0 * scale_w, src_w), clip(quad2[3].1 * scale_h, src_h)),
+        ];
+        out.push((boxed, score));
+    }
+    out
+}
+
+/// 文本框阅读顺序排序：先按行（中心 y 聚类，行高半数容差），行内按 x。
+pub fn sort_boxes_reading_order(boxes: &mut [([geom::Pt; 4], f64)]) {
+    let center = |q: &[geom::Pt; 4]| -> geom::Pt {
+        (
+            q.iter().map(|p| p.0).sum::<f64>() / 4.0,
+            q.iter().map(|p| p.1).sum::<f64>() / 4.0,
+        )
+    };
+    let height = |q: &[geom::Pt; 4]| -> f64 {
+        let d = |a: geom::Pt, b: geom::Pt| ((a.0 - b.0).powi(2) + (a.1 - b.1).powi(2)).sqrt();
+        d(q[0], q[3]).max(d(q[1], q[2]))
+    };
+    boxes.sort_by(|a, b| {
+        let (ca, cb) = (center(&a.0), center(&b.0));
+        let tol = height(&a.0).max(height(&b.0)) * 0.5;
+        if (ca.1 - cb.1).abs() > tol {
+            ca.1.partial_cmp(&cb.1).unwrap()
+        } else {
+            ca.0.partial_cmp(&cb.0).unwrap()
+        }
+    });
+}
+
+/// rec 输入宽度（_prepare_rec_image）：保持纵横比缩放到高 48，
+/// 上限 max(320, 48*w/h) 与 3200 的较小者。
+pub fn rec_target_width(crop_w: usize, crop_h: usize) -> usize {
+    let max_ratio = (REC_IMG_W as f64 / REC_IMG_H as f64).max(crop_w as f64 / crop_h.max(1) as f64);
+    let target_w = ((REC_IMG_H as f64 * max_ratio) as usize).min(REC_MAX_W);
+    target_w.max(1)
+}
+
+// =====================================================================
+// ort 推理部分
+// =====================================================================
+
+use ort::session::Session;
+use ort::value::Value;
+
+/// 创建推理会话：CPU 先行；directml feature 下优先 DML，失败回退 CPU。
+fn create_session(model_path: &Path, use_dml: bool) -> Result<Session> {
+    let builder = || -> std::result::Result<ort::session::builder::SessionBuilder, ort::Error> {
+        let b = Session::builder()?
+            .with_optimization_level(ort::session::builder::GraphOptimizationLevel::Level3)?
+            .with_intra_threads(4)?;
+        Ok(b)
+    };
+
+    #[cfg(feature = "directml")]
+    if use_dml {
+        match builder().and_then(|b| b.with_execution_providers([
+            ort::execution_providers::DirectMLExecutionProvider::default().build(),
+        ])) {
+            Ok(b) => match b.commit_from_file(model_path) {
+                Ok(s) => return Ok(s),
+                Err(e) => tracing::warn!(error = %e, "DML 会话创建失败，回退 CPU"),
+            },
+            Err(e) => tracing::warn!(error = %e, "DML EP 注册失败，回退 CPU"),
+        }
+    }
+    #[cfg(not(feature = "directml"))]
+    let _ = use_dml;
+
+    builder()
+        .and_then(|b| b.commit_from_file(model_path))
+        .map_err(|e| HseError::EngineNotReady(format!(
+            "ONNX 会话创建失败 {}: {e}（请确认 onnxruntime.dll 与 exe 同目录，或设置 HSE_ORT_DYLIB_PATH）",
+            model_path.display()
+        )))
+}
+
+/// PP-OCRv6 ONNX 识别器：det + rec 双会话常驻。
+pub struct OnnxRecognizer {
+    det: Session,
+    rec: Session,
+    char_list: Vec<String>,
+    rec_batch: usize,
+    /// det 前后处理参数（按档位从 inference.yml 读取，各档不同）
+    det_params: DetParams,
+}
+
+impl OnnxRecognizer {
+    /// 加载模型并建立会话。模型缺失/DLL 缺失返回 E1008。
+    pub fn new(cfg: &OnnxConfig) -> Result<Self> {
+        // load-dynamic：显式指定 DLL 路径。ort 环境为进程全局，
+        // 重复 commit 返回 Err（已初始化），忽略即可；首次失败会在
+        // create_session 时以明确错误暴露（DLL 缺失/版本不配套）。
+        if let Some(dylib) = resolve_ort_dylib() {
+            let _ = ort::init_from(dylib.to_string_lossy().as_ref())
+                .with_name("hse-onnx")
+                .commit();
+        } else {
+            let _ = ort::init().with_name("hse-onnx").commit();
+        }
+
+        let root = resolve_model_dir(cfg);
+        let det_dir = root.join(model_subdir("det", &cfg.det_tier));
+        let rec_dir = root.join(model_subdir("rec", &cfg.rec_tier));
+        let det_path = det_dir.join("inference.onnx");
+        let rec_path = rec_dir.join("inference.onnx");
+        for p in [&det_path, &rec_path] {
+            if !p.is_file() {
+                return Err(HseError::EngineNotReady(format!(
+                    "ONNX 模型缺失: {}（请放置 PP-OCRv6 模型目录，或设置 recognition.onnx.model_dir / HSE_ONNX_MODEL_DIR）",
+                    p.display()
+                )));
+            }
+        }
+
+        let char_list = dict::load_char_list(&rec_dir)?;
+        let det_params = DetParams::load(&det_dir);
+        let det = create_session(&det_path, cfg.use_dml)?;
+        let rec = create_session(&rec_path, cfg.use_dml)?;
+
+        // 字典长度与 rec 输出类别数一致性校验在首次推理时进行
+        //（recognize_crops 内比对输出末维；动态 shape 下会话期无法预知）
+
+        tracing::info!(
+            det = %cfg.det_tier, rec = %cfg.rec_tier,
+            chars = char_list.len(), "ONNX PP-OCRv6 引擎就绪"
+        );
+        Ok(Self { det, rec, char_list, rec_batch: cfg.rec_batch.max(1), det_params })
+    }
+
+    /// det：灰度条带 → 文本框（源图坐标，阅读顺序）。
+    fn detect(&mut self, gray: &[u8], w: usize, h: usize) -> Result<Vec<([geom::Pt; 4], f64)>> {
+        let (rw, rh) = det_resize_dims_capped(w as u32, h as u32, self.det_params.resize_long);
+        // 灰度单通道缩放 → CHW 三通道复制+归一化一步完成（零中间缓冲）
+        let resized = imgops::resize_hwc(gray, w, h, 1, rw as usize, rh as usize);
+        let input = imgops::det_normalize_chw_gray(&resized, rw as usize, rh as usize);
+
+        let tensor = Value::from_array((vec![1usize, 3, rh as usize, rw as usize], input))
+            .map_err(|e| HseError::Image(format!("det 张量构造失败: {e}")))?;
+        let outputs = self.det.run(ort::inputs!["x" => tensor])
+            .map_err(|e| HseError::ServiceUnavailable(format!("det 推理失败: {e}")))?;
+        let (shape, data) = outputs[0].try_extract_tensor::<f32>()
+            .map_err(|e| HseError::RecognitionFormat(format!("det 输出解析失败: {e}")))?;
+        // 期望 (1, 1, H, W)
+        if shape.len() != 4 {
+            return Err(HseError::RecognitionFormat(format!("det 输出维度异常: {shape:?}")));
+        }
+        let ph = shape[2] as usize;
+        let pw = shape[3] as usize;
+        if data.len() != pw * ph {
+            return Err(HseError::RecognitionFormat(format!(
+                "det 输出数据长度 {} 与 shape {shape:?} 不符", data.len()
+            )));
+        }
+        let mut boxes = db_postprocess(data, pw, ph, w as u32, h as u32, &self.det_params);
+        sort_boxes_reading_order(&mut boxes);
+        Ok(boxes)
+    }
+
+    /// rec：批量识别裁剪图，返回 (text, confidence) 顺序与输入一致。
+    fn recognize_crops(&mut self, crops: &[(Vec<u8>, usize, usize)]) -> Result<Vec<(String, f64)>> {
+        let mut results = Vec::with_capacity(crops.len());
+        for chunk in crops.chunks(self.rec_batch) {
+            // 每图目标宽（保持纵横比、高 48），批内统一补到最大宽；
+            // 灰度→CHW 张量一步完成（零中间拷贝）
+            let widths: Vec<(usize, usize)> = chunk.iter().map(|(_, cw, ch)| {
+                let (cw, ch) = ((*cw).max(1), (*ch).max(1));
+                let target_w = rec_target_width(cw, ch);
+                let resized_w = target_w.min(((REC_IMG_H as f64 * cw as f64 / ch as f64).ceil() as usize).max(1));
+                (resized_w, target_w)
+            }).collect();
+            let max_w = widths.iter().map(|&(_, tw)| tw).max().unwrap_or(REC_IMG_W);
+            let n = chunk.len();
+            let batch = imgops::rec_batch_gray_to_chw(chunk, REC_IMG_H, max_w, &widths);
+            let tensor = Value::from_array((vec![n, 3, REC_IMG_H, max_w], batch))
+                .map_err(|e| HseError::Image(format!("rec 张量构造失败: {e}")))?;
+            let outputs = self.rec.run(ort::inputs!["x" => tensor])
+                .map_err(|e| HseError::ServiceUnavailable(format!("rec 推理失败: {e}")))?;
+            let (shape, data) = outputs[0].try_extract_tensor::<f32>()
+                .map_err(|e| HseError::RecognitionFormat(format!("rec 输出解析失败: {e}")))?;
+            // 期望 (N, T, C)
+            if shape.len() != 3 || shape[0] as usize != n {
+                return Err(HseError::RecognitionFormat(format!("rec 输出维度异常: {shape:?}")));
+            }
+            let t_len = shape[1] as usize;
+            let c_len = shape[2] as usize;
+            if data.len() != n * t_len * c_len {
+                return Err(HseError::RecognitionFormat(format!(
+                    "rec 输出数据长度 {} 与 shape {shape:?} 不符", data.len()
+                )));
+            }
+            if c_len != self.char_list.len() {
+                return Err(HseError::RecognitionFormat(format!(
+                    "rec 输出类别数 {c_len} 与字典长度 {} 不一致", self.char_list.len()
+                )));
+            }
+            for i in 0..n {
+                let probs = &data[i * t_len * c_len..(i + 1) * t_len * c_len];
+                results.push(dict::ctc_greedy_decode(probs, t_len, c_len, &self.char_list));
+            }
+        }
+        Ok(results)
+    }
+
+    /// 单张灰度条带 → 拼接文本 + 平均置信度。
+    fn recognize_gray(&mut self, gray: &[u8], w: usize, h: usize) -> Result<(String, f64)> {
+        let boxes = self.detect(gray, w, h)?;
+        if boxes.is_empty() {
+            return Ok((String::new(), 0.0));
+        }
+        let mut crops = Vec::new();
+        for (quad, _) in &boxes {
+            match geom::crop_rotate(gray, w, h, quad) {
+                Some(c) => crops.push(c),
+                // 退化框占位（白底，避免黑块被误识别），保持索引对齐
+                None => crops.push((vec![255u8; 1], 1, 1)),
+            }
+        }
+        let texts = self.recognize_crops(&crops)?;
+        let mut joined = String::new();
+        let mut conf_sum = 0.0;
+        let mut conf_n = 0usize;
+        for (text, conf) in texts {
+            if text.trim().is_empty() { continue; }
+            if !joined.is_empty() { joined.push('\n'); }
+            joined.push_str(text.trim());
+            conf_sum += conf;
+            conf_n += 1;
+        }
+        let conf = if conf_n > 0 { conf_sum / conf_n as f64 } else { 0.0 };
+        Ok((joined, conf))
+    }
+}
+
+impl Recognizer for OnnxRecognizer {
+    /// 逐条带模式（1x1 网格）。多格网格输入直接拒绝——
+    /// 流水线在 runtime=onnx 时强制 grid.enabled=false，不应出现此情况。
+    fn recognize(&mut self, image_png: &[u8], rows: u32, cols: u32) -> Result<Vec<CellText>> {
+        if rows != 1 || cols != 1 {
+            return Err(HseError::ConfigInvalid(
+                "onnx 引擎仅支持逐条带（1x1）模式，请保持 grid.enabled=false（runtime=onnx 时流水线自动设置）".into(),
+            ));
+        }
+        let img = image::load_from_memory(image_png)
+            .map_err(|e| HseError::Image(format!("条带 PNG 解码失败: {e}")))?
+            .to_luma8();
+        let (w, h) = (img.width() as usize, img.height() as usize);
+        if w == 0 || h == 0 {
+            return Ok(vec![CellText { row: 1, col: 1, text: String::new(), confidence: None }]);
+        }
+        let (text, conf) = self.recognize_gray(img.as_raw(), w, h)?;
+        Ok(vec![CellText {
+            row: 1,
+            col: 1,
+            text,
+            confidence: if text.is_empty() { None } else { Some(conf.clamp(0.0, 1.0)) },
+        }])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn det_dims_round128() {
+        // 与 VSE onnx_ocr.py `_det_predict` 逐位一致：先按长边 960 求比例，
+        // 再对宽高各自 **向上** 取 128 倍数 —— 960 本身不是 128 的倍数，
+        // (960+127)//128*128 = 1024，故结果是 1024 而非 960。
+        // 1920x1080 → 960x540 → 1024x640
+        assert_eq!(det_resize_dims(1920, 1080), (1024, 640));
+        // 小图放大：320x40 → ratio 3 → 960x120 → 1024x128
+        assert_eq!(det_resize_dims(320, 40), (1024, 128));
+        // 方形：100x100 → 960x960 → 1024x1024
+        assert_eq!(det_resize_dims(100, 100), (1024, 1024));
+    }
+
+    #[test]
+    fn db_postprocess_synthetic() {
+        // 40x20 概率图，中央 (5,5)-(35,15) 高概率矩形 → 应出一个框
+        let (pw, ph) = (40, 20);
+        let mut pred = vec![0.0f32; pw * ph];
+        for y in 5..=15 {
+            for x in 5..=35 {
+                pred[y * pw + x] = 0.9;
+            }
+        }
+        let boxes = db_postprocess(&pred, pw, ph, 80, 40, &DetParams::default());
+        assert_eq!(boxes.len(), 1);
+        let (q, score) = &boxes[0];
+        assert!(*score > 0.8);
+        // 源图坐标放大 2 倍 + unclip 扩张：框应覆盖 (10,10)-(70,30) 附近
+        assert!(q[0].0 <= 12.0 && q[0].1 <= 12.0, "quad={q:?}");
+        assert!(q[2].0 >= 66.0 && q[2].1 >= 28.0, "quad={q:?}");
+    }
+
+    #[test]
+    fn db_postprocess_low_score_rejected() {
+        // 概率 0.35 > thresh 但 box_score < 0.6 → 拒绝
+        let (pw, ph) = (30, 10);
+        let mut pred = vec![0.0f32; pw * ph];
+        for y in 2..=7 {
+            for x in 2..=27 {
+                pred[y * pw + x] = 0.35;
+            }
+        }
+        let boxes = db_postprocess(&pred, pw, ph, 30, 10, &DetParams::default());
+        assert!(boxes.is_empty());
+    }
+
+    #[test]
+    fn det_params_differ_by_tier() {
+        // small：显式 resize_long=960 + 0.3/0.6/1.5/1000
+        let small = "PreProcess:\n  transform_ops:\n  - DetResizeForTest:\n      resize_long: 960\nPostProcess:\n  name: DBPostProcess\n  thresh: 0.3\n  box_thresh: 0.6\n  max_candidates: 1000\n  unclip_ratio: 1.5\n";
+        let p = DetParams::from_yml(small);
+        assert_eq!(p, DetParams { thresh: 0.3, box_thresh: 0.6, unclip_ratio: 1.5, max_candidates: 1000, resize_long: Some(960) });
+        // tiny：DetResizeForTest 为 null（无 resize_long）+ 0.2/0.4/1.4/3000
+        let tiny = "PreProcess:\n  transform_ops:\n  - DetResizeForTest: null\nPostProcess:\n  box_thresh: 0.4\n  max_candidates: 3000\n  name: DBPostProcess\n  thresh: 0.2\n  unclip_ratio: 1.4\n";
+        let p = DetParams::from_yml(tiny);
+        assert_eq!((p.thresh, p.box_thresh, p.unclip_ratio, p.max_candidates), (0.2, 0.4, 1.4, 3000));
+        assert_eq!(p.resize_long, None, "tiny 无 resize_long，走默认 736/min 分支");
+        // medium：0.2/0.45/1.4/3000，DetResizeForTest 同为 null
+        let medium = "PreProcess:\n  transform_ops:\n  - DetResizeForTest: null\nPostProcess:\n  box_thresh: 0.45\n  max_candidates: 3000\n  name: DBPostProcess\n  thresh: 0.2\n  unclip_ratio: 1.4\n";
+        let p = DetParams::from_yml(medium);
+        assert_eq!((p.thresh, p.box_thresh, p.unclip_ratio, p.max_candidates), (0.2, 0.45, 1.4, 3000));
+        assert_eq!(p.resize_long, None);
+        // 回归：`- DetResizeForTest: null` 必须把 resize_long 置 None，
+        // 不能保留默认 Some(960)（否则 tiny/medium 走错缩放分支）。
+        // CRLF 行尾同样成立。
+        let crlf = "PreProcess:\r\n  - DetResizeForTest: null\r\nPostProcess:\r\n  thresh: 0.2\r\n";
+        assert_eq!(DetParams::from_yml(crlf).resize_long, None);
+        // 完全没有 DetResizeForTest 算子时保留默认兜底
+        assert_eq!(DetParams::from_yml("Global:\n  model_name: x\n"), DetParams::default());
+    }
+
+    #[test]
+    fn det_resize_two_branches() {
+        // small 分支：可放大，宽高各自向上取 128 倍（960 → 1024）
+        assert_eq!(det_resize_dims_with(320, 40, Some(960)), (1024, 128));
+        assert_eq!(det_resize_dims_with(1920, 1080, Some(960)), (1024, 640));
+        // None 分支：短边 ≥736 不缩放，仅就近取 32 倍（1080/32=33.75 → 34*32=1088）
+        assert_eq!(det_resize_dims_with(1920, 1080, None), (1920, 1088));
+        // None 分支：短边 <736 放大到 736（800x600 → ratio 1.2267 → 981x736 → 992x736）
+        assert_eq!(det_resize_dims_with(800, 600, None), (992, 736));
+        // 极端细长条带在 None 分支会被放大到极大尺寸（下方 cap 逻辑负责收敛）
+        let (w, h) = det_resize_dims_with(720, 60, None);
+        assert_eq!(h, 736);
+        assert!(w > 8000);
+    }
+
+    #[test]
+    fn det_dims_capped_for_long_strip() {
+        // 细长条带上限保护：面积不超过 4M 像素，且保持 32 倍数与纵横比近似
+        let (w, h) = det_resize_dims_capped(720, 60, None);
+        assert!((w as usize) * (h as usize) <= 4_200_000, "{w}x{h}");
+        assert_eq!(w % 32, 0);
+        assert_eq!(h % 32, 0);
+        // small 档正常尺寸不受 cap 影响（1024x640 = 65 万像素，远低于上限）
+        assert_eq!(det_resize_dims_capped(1920, 1080, Some(960)), (1024, 640));
+        assert_eq!(det_resize_dims_capped(320, 40, Some(960)), (1024, 128));
+        // 细长条带 cap 后实测 7072x576 ≈ 407 万像素
+        assert_eq!((w, h), (7072, 576));
+    }
+
+    #[test]
+    fn reading_order_two_lines() {
+        let mk = |x: f64, y: f64| -> ([geom::Pt; 4], f64) {
+            ([(x, y), (x + 40.0, y), (x + 40.0, y + 10.0), (x, y + 10.0)], 0.9)
+        };
+        // 乱序：第二行左、第一行右、第一行左
+        let mut boxes = vec![mk(0.0, 30.0), mk(50.0, 0.0), mk(0.0, 0.0)];
+        sort_boxes_reading_order(&mut boxes);
+        assert_eq!(boxes[0].0[0], (0.0, 0.0));
+        assert_eq!(boxes[1].0[0], (50.0, 0.0));
+        assert_eq!(boxes[2].0[0], (0.0, 30.0));
+    }
+
+    #[test]
+    fn rec_width_rules() {
+        // 短文本：保持 320 基准
+        assert_eq!(rec_target_width(100, 48), 320);
+        // 长文本：按纵横比扩展
+        assert_eq!(rec_target_width(960, 48), 960);
+        // 超长：cap 3200
+        assert_eq!(rec_target_width(10000, 48), 3200);
+    }
+
+    #[test]
+    fn model_subdir_names() {
+        assert_eq!(model_subdir("det", "small"), "PP-OCRv6_small_det_onnx");
+        assert_eq!(model_subdir("rec", "tiny"), "PP-OCRv6_tiny_rec_onnx");
+    }
+}
+
+/// ONNX 端到端集成测试（需真实 DLL + 模型，CI 冒烟门禁专用）。
+/// 运行：cargo test -p hse-recognize -- --ignored
+/// 环境：ORT_DYLIB_PATH 指向 onnxruntime.dll（1.22.x），
+///       HSE_ONNX_MODEL_DIR 指向含 PP-OCRv6_small_{det,rec}_onnx 的目录。
+#[cfg(test)]
+mod integration {
+    use super::*;
+
+    /// CI 通过环境变量注入模型目录与档位，使同一套冒烟能逐档运行。
+    /// 三档的 det 后处理参数与 rec 字典长度互不相同，必须分别验证。
+    fn cfg_from_env() -> OnnxConfig {
+        let mut cfg = OnnxConfig::default();
+        if let Ok(d) = std::env::var("HSE_ONNX_MODEL_DIR") {
+            cfg.model_dir = Some(d);
+        }
+        if let Ok(t) = std::env::var("HSE_ONNX_DET_TIER") {
+            cfg.det_tier = t;
+        }
+        if let Ok(t) = std::env::var("HSE_ONNX_REC_TIER") {
+            cfg.rec_tier = t;
+        }
+        eprintln!("smoke 档位: det={} rec={}", cfg.det_tier, cfg.rec_tier);
+        cfg
+    }
+
+    /// 合成一张"字幕条带"：白底 + 黑色粗横条（模拟文字笔画密集区）。
+    /// 不校验具体文字（合成图无真实字形），只验证全链路：
+    /// 会话建立 → det 概率图 → DB 后处理出框 → rec 推理 → CTC 解码不崩溃、
+    /// 输出结构合法。真实文字精度由 M-F 测试集验收。
+    #[test]
+    #[ignore = "需要 onnxruntime.dll 与 PP-OCRv6 模型（CI 冒烟测试运行）"]
+    fn onnx_pipeline_smoke() {
+        let cfg = cfg_from_env();
+        let mut rec = OnnxRecognizer::new(&cfg)
+            .expect("引擎构建失败：检查 ORT_DYLIB_PATH / HSE_ONNX_MODEL_DIR");
+
+        // 720x60 白底，中央画两条黑横带（模拟两行文字的笔画区域）
+        let (w, h) = (720usize, 60usize);
+        let mut img = image::GrayImage::from_pixel(w as u32, h as u32, image::Luma([255u8]));
+        for y in 10..22 {
+            for x in 60..660 {
+                if (x / 7 + y) % 3 != 0 { // 断续笔画，避免实心块被 DB 判为背景纹理
+                    img.put_pixel(x, y, image::Luma([20u8]));
+                }
+            }
+        }
+        for y in 36..48 {
+            for x in 100..620 {
+                if (x / 5 + y) % 3 != 0 {
+                    img.put_pixel(x, y, image::Luma([20u8]));
+                }
+            }
+        }
+        let mut png: Vec<u8> = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+
+        let cells = rec.recognize(&png, 1, 1).expect("识别失败");
+        assert_eq!(cells.len(), 1);
+        assert_eq!((cells[0].row, cells[0].col), (1, 1));
+        if let Some(c) = cells[0].confidence {
+            assert!((0.0..=1.0).contains(&c));
+        }
+        eprintln!("smoke 输出: text={:?} conf={:?}", cells[0].text, cells[0].confidence);
+
+        // 多格网格必须被拒绝（逐条带约束）
+        assert!(rec.recognize(&png, 3, 10).is_err());
+    }
+
+    /// 空白条带：应返回空文本而非报错（无字幕帧路径）。
+    #[test]
+    #[ignore = "需要 onnxruntime.dll 与 PP-OCRv6 模型（CI 冒烟测试运行）"]
+    fn onnx_blank_strip() {
+        let cfg = cfg_from_env();
+        let mut rec = OnnxRecognizer::new(&cfg).expect("引擎构建失败");
+        let img = image::GrayImage::from_pixel(720, 60, image::Luma([255u8]));
+        let mut png: Vec<u8> = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        let cells = rec.recognize(&png, 1, 1).expect("空白条带不应报错");
+        assert!(cells[0].text.trim().is_empty(), "空白条带应无文本: {:?}", cells[0].text);
+    }
+}

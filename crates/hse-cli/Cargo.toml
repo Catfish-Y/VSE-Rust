@@ -1,0 +1,31 @@
+[package]
+name = "hse-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "hse_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "hse"
+path = "src/main.rs"
+
+[features]
+default = []
+directml = ["hse-recognize/directml"]
+
+[dependencies]
+hse-core.workspace = true
+hse-video.workspace = true
+hse-detect.workspace = true
+hse-strip.workspace = true
+hse-grid.workspace = true
+hse-recognize.workspace = true
+hse-post.workspace = true
+hse-output.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+clap.workspace = true
