@@ -50,7 +50,20 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "workspace manifest 解析失败" }
 
       - name: Unit tests (全 workspace)
-        run: cargo test --workspace
+        shell: pwsh
+        run: |
+          cargo test --workspace 2>&1 | Tee-Object -FilePath test-output.txt
+          $code = $LASTEXITCODE
+          if ($code -ne 0) {
+            $keys = Get-Content test-output.txt | Select-String -Pattern '^error|panicked at|assertion|Caused by:|not found in|cannot find|expected|mismatched types' |
+              Select-Object -First 40
+            foreach ($k in $keys) {
+              $msg = ($k.Line -replace "`r", '' -replace '%', '%25' -replace "`n", '%0A')
+              Write-Host "::error file=Cargo.toml,line=1::$msg"
+            }
+            Write-Host "::error::cargo test 失败，退出码 $code"
+            exit $code
+          }
 
       - name: Download ONNX Runtime 1.22.0 (与 ort rc.10 配套)
         shell: pwsh

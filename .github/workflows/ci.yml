@@ -55,8 +55,34 @@ jobs:
         continue-on-error: true
 
       # 纯算法单测不依赖 ORT DLL（load-dynamic 仅运行时加载）
+      # 失败时把关键报错转成 GitHub error annotation：
+      # 日志下载 API 需 admin 权限，而 annotations 可公开读取，
+      # 便于在无 admin 令牌时仍能定位编译/断言错误。
       - name: Unit tests
-        run: cargo test --workspace
+        shell: pwsh
+        run: |
+          cargo test --workspace 2>&1 | Tee-Object -FilePath test-output.txt
+          $code = $LASTEXITCODE
+          if ($code -ne 0) {
+            $lines = Get-Content test-output.txt
+            $keys = $lines | Select-String -Pattern '^error|^warning: unused|panicked at|assertion|Caused by:|not found in|cannot find|expected|mismatched types' |
+              Select-Object -First 40
+            foreach ($k in $keys) {
+              $msg = ($k.Line -replace "`r", '' -replace '%', '%25' -replace "`n", '%0A')
+              Write-Host "::error file=Cargo.toml,line=1::$msg"
+            }
+            Write-Host "::error::cargo test 失败，退出码 $code（详见上方 annotation）"
+            exit $code
+          }
+
+      - name: Upload test output (失败诊断)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-output
+          path: test-output.txt
+          retention-days: 3
+          if-no-files-found: ignore
 
       # ONNX 真实推理冒烟：与 release 门禁同源，PR 阶段即暴露引擎问题
       - name: Download ONNX Runtime 1.22.0 (与 ort rc.10 配套)
