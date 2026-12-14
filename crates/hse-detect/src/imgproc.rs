@@ -45,8 +45,10 @@ fn integral(gray: &GrayImage) -> (Vec<u64>, usize) {
     (it, stride)
 }
 
-/// 自适应均值二值化：窗口 win（奇数），像素 > 局部均值 - offset 判为前景(255)。
-/// 返回白字黑底掩码。
+/// 自适应均值二值化：窗口 win（奇数），像素比局部均值**亮** offset 以上
+/// （v > mean + offset）判为前景(255)，返回白字黑底掩码。
+/// 注意：针对「亮字暗底」字幕，用 +offset 才能把均匀暗背景判为 0；
+/// 若用 -offset，均匀背景因 v==mean>mean-offset 会被整片点亮（错误）。
 pub fn adaptive_threshold(gray: &GrayImage, win: u32, offset: i32) -> GrayImage {
     let w = gray.width();
     let h = gray.height();
@@ -60,10 +62,14 @@ pub fn adaptive_threshold(gray: &GrayImage, win: u32, offset: i32) -> GrayImage 
             let x1 = (x + r + 1).min(w as i64) as usize;
             let y1 = (y + r + 1).min(h as i64) as usize;
             let area = ((x1 - x0) * (y1 - y0)) as u64;
-            let sum = it[y1 * stride + x1] - it[y0 * stride + x1] - it[y1 * stride + x0] + it[y0 * stride + x0];
+            // 先加后减：数学上等价于 I(y1,x1)-I(y0,x1)-I(y1,x0)+I(y0,x0)，
+            // 但顺序减法会产生负中间值（左上块累积和 > 窗口和时），
+            // u64 下溢在 debug 构建直接 panic。分组后两括号均 ≥ 真实和，安全。
+            let sum = (it[y1 * stride + x1] + it[y0 * stride + x0])
+                - (it[y0 * stride + x1] + it[y1 * stride + x0]);
             let mean = sum as f64 / area as f64;
             let v = gray.get_pixel(x as u32, y as u32).0[0] as f64;
-            out.put_pixel(x as u32, y as u32, image::Luma([if v > mean - offset as f64 { 255 } else { 0 }]));
+            out.put_pixel(x as u32, y as u32, image::Luma([if v > mean + offset as f64 { 255 } else { 0 }]));
         }
     }
     out
