@@ -394,10 +394,17 @@ impl OnnxRecognizer {
         // load-dynamic：显式指定 DLL 路径。ort 环境为进程全局，
         // 重复 commit 返回 Err（已初始化），忽略即可；首次失败会在
         // create_session 时以明确错误暴露（DLL 缺失/版本不配套）。
+        // 注意：init_from 返回 Result<EnvironmentBuilder, LoadDynamicError>，
+        // 必须先解包才能链式 with_name/commit；DLL 缺失在此即报错，
+        // 比延迟到 create_session 更早、信息更明确。
         if let Some(dylib) = resolve_ort_dylib() {
-            let _ = ort::init_from(dylib.to_string_lossy().as_ref())
-                .with_name("hse-onnx")
-                .commit();
+            let builder = ort::init_from(dylib.to_string_lossy().as_ref()).map_err(|e| {
+                HseError::EngineNotReady(format!(
+                    "加载 onnxruntime.dll 失败（{}）: {e}（需 ONNX Runtime 1.22.x，与 ort 2.0.0-rc.10 配套）",
+                    dylib.display()
+                ))
+            })?;
+            let _ = builder.with_name("hse-onnx").commit();
         } else {
             let _ = ort::init().with_name("hse-onnx").commit();
         }

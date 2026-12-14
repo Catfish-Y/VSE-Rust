@@ -6,7 +6,7 @@
 pub mod decode;
 pub mod probe;
 
-pub use decode::{FrameReader, GrayFrame};
+pub use decode::{FrameReader, FrameReaderSpec, GrayFrame};
 pub use probe::{export_soft_sub, probe_video};
 
 use hse_core::error::{HseError, Result};

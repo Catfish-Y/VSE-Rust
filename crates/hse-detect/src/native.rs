@@ -12,7 +12,7 @@ use hse_core::contract::{FrameRecord, VideoMeta};
 use hse_core::error::{HseError, Result};
 use hse_core::workdir::WorkDir;
 use hse_video::{FrameReader, FrameReaderSpec};
-use image::{GrayImage, Luma};
+use image::GrayImage;
 
 use crate::imgproc;
 
@@ -168,6 +168,7 @@ fn temporal_median(samples: &[GrayImage]) -> GrayImage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use image::Luma;
 
     #[test]
     fn median_absorbs_static() {

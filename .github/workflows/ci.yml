@@ -61,17 +61,27 @@ jobs:
       - name: Unit tests
         shell: pwsh
         run: |
-          cargo test --workspace 2>&1 | Tee-Object -FilePath test-output.txt
+          cargo test --workspace --message-format short 2>&1 | Tee-Object -FilePath test-output.txt
           $code = $LASTEXITCODE
           if ($code -ne 0) {
+            # --message-format short 输出 "路径:行:列: error[...]: 说明"，
+            # 直接带定位信息，便于在无 admin 令牌读日志时精确定位。
             $lines = Get-Content test-output.txt
-            $keys = $lines | Select-String -Pattern '^error|^warning: unused|panicked at|assertion|Caused by:|not found in|cannot find|expected|mismatched types' |
-              Select-Object -First 40
-            foreach ($k in $keys) {
-              $msg = ($k.Line -replace "`r", '' -replace '%', '%25' -replace "`n", '%0A')
-              Write-Host "::error file=Cargo.toml,line=1::$msg"
+            $n = 0
+            foreach ($l in $lines) {
+              if ($n -ge 60) { break }
+              if ($l -match '^(?<f>[^:]+):(?<ln>\d+):(?<col>\d+):\s*(?<rest>.+)$') {
+                $f = $Matches['f'].Trim() -replace '\\','/'
+                $msg = $Matches['rest'] -replace '%','%25' -replace "`r",'' -replace "`n",'%0A'
+                Write-Host "::error file=$f,line=$($Matches['ln']),col=$($Matches['col'])::$msg"
+                $n++
+              } elseif ($l -match 'panicked at|assertion|^error: could not compile|^error\[|test result: FAILED') {
+                $msg = $l -replace '%','%25' -replace "`r",'' -replace "`n",'%0A'
+                Write-Host "::error::$msg"
+                $n++
+              }
             }
-            Write-Host "::error::cargo test 失败，退出码 $code（详见上方 annotation）"
+            Write-Host "::error::cargo test 失败，退出码 $code"
             exit $code
           }
 

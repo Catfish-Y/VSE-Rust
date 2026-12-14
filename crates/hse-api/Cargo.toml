@@ -3,6 +3,7 @@ name = "hse-api"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [[bin]]
 name = "hse-server"

@@ -3,6 +3,7 @@ name = "hse-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [lib]
 name = "hse_cli"

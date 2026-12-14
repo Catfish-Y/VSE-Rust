@@ -49,7 +49,8 @@ hse-recognize = { path = "crates/hse-recognize" }
 hse-post = { path = "crates/hse-post" }
 hse-output = { path = "crates/hse-output" }
 hse-cli = { path = "crates/hse-cli" }
-hse-api = { path = "crates/hse-api" }
+# 注：hse-api 是 workspace 成员且无其他 crate 依赖它，
+# 无需在此声明（否则 cargo 报 unused workspace dependency）。
 
 [profile.release]
 lto = "thin"

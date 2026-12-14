@@ -29,12 +29,13 @@ struct ChatRequest<'a> {
 #[derive(Serialize)]
 struct Message<'a> {
     role: &'a str,
-    content: Vec<ContentPart<'a>>,
+    content: Vec<ContentPart>,
 }
 
+// 两个变体均持有 String（无借用），故不需要生命周期参数。
 #[derive(Serialize)]
 #[serde(tag = "type")]
-enum ContentPart<'a> {
+enum ContentPart {
     #[serde(rename = "text")]
     Text { text: String },
     #[serde(rename = "image_url")]
