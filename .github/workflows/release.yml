@@ -186,9 +186,11 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist/hse/models, dist/models | Out-Null
-          # -Mirror 指向已校验副本：脚本仍会逐个复核 SHA256，不符才回源下载
+          # -Mirror 指向已校验副本：脚本仍会逐个复核 SHA256，不符才回源下载。
+          # 注意：调用 .ps1 不会更新 $LASTEXITCODE（那是原生命令专属），
+          # 脚本失败靠内部 throw + ErrorActionPreference=Stop 传导为 step 失败；
+          # 此处若检查 $null -ne 0 会恒真，成功也被误判为失败（v0.1.0 首发即栽在此）。
           ./scripts/fetch-models.ps1 -Dest dist/hse/models -Mirror verified-models
-          if ($LASTEXITCODE -ne 0) { throw "模型准备失败，终止发布" }
           foreach ($t in @("tiny", "small", "medium")) {
             foreach ($k in @("det", "rec")) {
               $m = "PP-OCRv6_${t}_${k}_onnx"
