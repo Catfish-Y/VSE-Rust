@@ -42,6 +42,13 @@ jobs:
           npm install
           npm run build
 
+      # 硬性前置：manifest 与依赖图自洽（与 ci.yml 同源）
+      - name: Validate workspace manifests
+        shell: pwsh
+        run: |
+          cargo metadata --format-version 1 --no-deps | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "workspace manifest 解析失败" }
+
       - name: Unit tests (全 workspace)
         run: cargo test --workspace
 

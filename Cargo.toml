@@ -48,6 +48,7 @@ hse-grid = { path = "crates/hse-grid" }
 hse-recognize = { path = "crates/hse-recognize" }
 hse-post = { path = "crates/hse-post" }
 hse-output = { path = "crates/hse-output" }
+hse-cli = { path = "crates/hse-cli" }
 hse-api = { path = "crates/hse-api" }
 
 [profile.release]

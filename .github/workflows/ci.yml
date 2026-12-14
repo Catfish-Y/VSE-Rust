@@ -36,6 +36,16 @@ jobs:
           npm install
           npm run build
 
+      # 硬性前置：workspace manifest 与依赖图必须自洽。
+      # 放在软失败的 fmt/clippy 之前，避免 manifest 错误被 continue-on-error
+      # 吞掉、直到 Unit tests 才暴露（首次 CI 即因此漏报）。
+      # --no-deps 只解析本地图，不拉取 crates.io 索引，秒级完成。
+      - name: Validate workspace manifests
+        shell: pwsh
+        run: |
+          cargo metadata --format-version 1 --no-deps | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "workspace manifest 解析失败" }
+
       - name: Format check
         run: cargo fmt --all -- --check
         continue-on-error: true
