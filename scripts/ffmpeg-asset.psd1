@@ -1,4 +1,4 @@
-﻿# HSE 专用精简 LGPL FFmpeg 产物清单 —— CI / Release / 本地准备的唯一事实来源。
+# HSE 专用精简 LGPL FFmpeg 产物清单 —— CI / Release / 本地准备的唯一事实来源。
 #
 # 与 scripts/models.psd1 同一套思路：URL + 字节数 + SHA256 集中锁定，避免多处漂移。
 #
@@ -24,13 +24,13 @@
     Archive    = 'hse-ffmpeg-9.1-win64-lgpl.zip'
     MaxTotalMB = 60
     Files      = @(
-        @{ Name = 'ffmpeg.exe';                       Size = 0; Sha256 = '' }
-        @{ Name = 'ffprobe.exe';                      Size = 0; Sha256 = '' }
-        @{ Name = 'BUILD-INFO.txt';                   Size = 0; Sha256 = '' }
-        @{ Name = 'licenses/FFmpeg-COPYING.LGPLv2.1'; Size = 0; Sha256 = '' }
-        @{ Name = 'licenses/FFmpeg-LICENSE.md';       Size = 0; Sha256 = '' }
-        @{ Name = 'licenses/dav1d-COPYING';           Size = 0; Sha256 = '' }
-        @{ Name = 'licenses/zlib-LICENSE';            Size = 0; Sha256 = '' }
-        @{ Name = 'licenses/bzip2-LICENSE';           Size = 0; Sha256 = '' }
+        @{ Name = 'ffmpeg.exe';                       Size = 12169728; Sha256 = '46642ef935f365c896296eb5dd159a76434726cfb3eab6521cd6681d4b092601' }
+        @{ Name = 'ffprobe.exe';                      Size = 11958784; Sha256 = 'a2506981b2e2e05914ef5e1d5b807f3f197fdd65f03f733938c14b14e8a27227' }
+        @{ Name = 'BUILD-INFO.txt';                   Size = 2139; Sha256 = 'ea9988c6dd10c93d4fd1b4a52efd7596fb45b55b772cc502994199d4b6103fb1' }
+        @{ Name = 'licenses/FFmpeg-COPYING.LGPLv2.1'; Size = 26517; Sha256 = '246041b6ecf9bc32d718a62c57877c78b5eb397b6467e74ed7ae2626ab189c30' }
+        @{ Name = 'licenses/FFmpeg-LICENSE.md';       Size = 4352; Sha256 = 'e6dc72d5665a1ebd6dcc841de59278dad4ca77ecc47b03f1064a55c3e9ea8bb8' }
+        @{ Name = 'licenses/dav1d-COPYING';           Size = 1317; Sha256 = 'dd92c3c2247c5651606fc23a5e2d6a1ebc5ace9a3e49cbde0e12f05ad1cb1ee5' }
+        @{ Name = 'licenses/zlib-LICENSE';            Size = 1002; Sha256 = '845efc77857d485d91fb3e0b884aaa929368c717ae8186b66fe1ed2495753243' }
+        @{ Name = 'licenses/bzip2-LICENSE';           Size = 1896; Sha256 = 'c6dbbf828498be844a89eaa3b84adbab3199e342eb5cb2ed2f0d4ba7ec0f38a3' }
     )
 }
