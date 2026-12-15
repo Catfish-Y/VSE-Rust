@@ -106,12 +106,21 @@ cross_prefix=x86_64-w64-mingw32-
 cc="${cross_prefix}clang"
 command -v "$cc" >/dev/null 2>&1 || { echo "工具链未就位: $cc" >&2; exit 1; }
 
-# meson 用 llvm-mingw 自带的 llvm-ar / llvm-strip（比 binutils 兼容 wrapper 更稳），
-# 缺失时回落到 ${cross_prefix}ar / strip。
+# meson 用 llvm-mingw 自带的 llvm-ar（比 binutils 兼容 wrapper 更稳），缺失时回落。
+# ar 与 strip 必须分别探测：llvm-mingw 有 <triple>-llvm-ar 但**没有**
+# <triple>-llvm-strip（只有不带前缀的 llvm-strip）；捆绑探测会让 strip_bin
+# 指向不存在的命令，编译全部完成后才在收尾 strip 处 127 失败（第二轮 CI 实测）。
 if command -v "${cross_prefix}llvm-ar" >/dev/null 2>&1; then
-  ar_bin="${cross_prefix}llvm-ar"; strip_bin="${cross_prefix}llvm-strip"
+  ar_bin="${cross_prefix}llvm-ar"
 else
-  ar_bin="${cross_prefix}ar"; strip_bin="${cross_prefix}strip"
+  ar_bin="${cross_prefix}ar"
+fi
+if command -v "${cross_prefix}llvm-strip" >/dev/null 2>&1; then
+  strip_bin="${cross_prefix}llvm-strip"
+elif command -v llvm-strip >/dev/null 2>&1; then
+  strip_bin=llvm-strip
+else
+  strip_bin="${cross_prefix}strip"
 fi
 
 # ── 3a. zlib（静态库）───────────────────────────────────────────────────────
