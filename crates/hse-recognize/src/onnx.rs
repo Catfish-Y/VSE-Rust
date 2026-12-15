@@ -547,12 +547,6 @@ impl OnnxRecognizer {
         Ok(boxes)
     }
 
-    fn detect(&mut self, gray: &[u8], w: usize, h: usize) -> Result<Vec<([geom::Pt; 4], f64)>> {
-        let dims = self.det_dims(w, h);
-        let params = self.det_params;
-        self.detect_with(gray, w, h, &params, dims)
-    }
-
     /// rec：批量识别裁剪图，返回 (text, confidence) 顺序与输入一致。
     fn recognize_crops(&mut self, crops: &[(Vec<u8>, usize, usize)]) -> Result<Vec<(String, f64)>> {
         let mut results = Vec::with_capacity(crops.len());

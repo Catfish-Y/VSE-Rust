@@ -31,7 +31,9 @@ hse-detect.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
-tauri = { version = "2", features = [] }
+# protocol-asset：tauri.conf.json 启用 assetProtocol（预览播放器 convertFileSrc）
+# 要求 Cargo feature 同步开启，否则 tauri-build 校验失败
+tauri = { version = "2", features = ["protocol-asset"] }
 tauri-plugin-dialog = "2"
 tauri-plugin-opener = "2"
 uuid.workspace = true
