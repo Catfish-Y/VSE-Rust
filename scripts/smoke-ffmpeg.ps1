@@ -136,7 +136,10 @@ $srcArgs = @('-hide_banner','-loglevel','error','-y','-f','lavfi',
 $mp4 = Join-Path $WorkDir 'sample.mp4'
 Run $gen ($srcArgs + @('-c:v','mpeg4','-q:v','5',$mp4)) | Out-Null
 $mkv = Join-Path $WorkDir 'sample.mkv'
-Run $gen ($srcArgs + @('-c:v','ffv1',$mkv)) | Out-Null
+# MKV 用 vp9：白名单内的真实场景编码（webm/mkv 常见），且能覆盖 mkv demuxer。
+# 不用 ffv1（无损归档编码，不在白名单，真实用户视频几乎不会遇到；
+# 第三轮 CI 实测：精简版无 ffv1 解码器导致冒烟误报）。
+Run $gen ($srcArgs + @('-c:v','libvpx-vp9','-b:v','200k',$mkv)) | Out-Null
 $ts  = Join-Path $WorkDir 'sample.ts'
 Run $gen ($srcArgs + @('-c:v','mpeg2video','-q:v','5','-f','mpegts',$ts)) | Out-Null
 $avi = Join-Path $WorkDir 'sample.avi'
@@ -174,7 +177,7 @@ foreach ($f in @($mp4, $mkv, $ts, $avi, $subMp4, $subMkv)) {
         Fail "$f 分辨率异常: $($v.width)x$($v.height)"
     }
     if (-not $v.avg_frame_rate -and -not $v.r_frame_rate) { Fail "$f 缺帧率字段" }
-    # MKV/FFV1 的 stream.duration 可能为空，probe.rs 会回落到 format.duration，
+    # MKV（vp9 等）的 stream.duration 可能为空，probe.rs 会回落到 format.duration，
     # 这里同样要求二者至少有一个可用（与 Rust 侧逻辑一致）。
     $dur = if ($v.duration) { $v.duration } else { $j.format.duration }
     if (-not $dur -or [double]$dur -le 0) { Fail "$f 无法读取时长" }
