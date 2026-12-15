@@ -24,8 +24,8 @@
     Archive    = 'hse-ffmpeg-9.1-win64-lgpl.zip'
     MaxTotalMB = 60
     Files      = @(
-        @{ Name = 'ffmpeg.exe';                       Size = 12169728; Sha256 = '46642ef935f365c896296eb5dd159a76434726cfb3eab6521cd6681d4b092601' }
-        @{ Name = 'ffprobe.exe';                      Size = 11958784; Sha256 = 'a2506981b2e2e05914ef5e1d5b807f3f197fdd65f03f733938c14b14e8a27227' }
+        @{ Name = 'ffmpeg.exe';                       Size = 12169728; Sha256 = '341d3adb730b2f63a98f2559da61b39772c2875ef0385c11a66609f0b712e8b4' }
+        @{ Name = 'ffprobe.exe';                      Size = 11958784; Sha256 = 'b8db16ca3af170b531f1493ea3cbfab9cb3767d21403e053514fbc6284a3b764' }
         @{ Name = 'BUILD-INFO.txt';                   Size = 2139; Sha256 = 'ea9988c6dd10c93d4fd1b4a52efd7596fb45b55b772cc502994199d4b6103fb1' }
         @{ Name = 'licenses/FFmpeg-COPYING.LGPLv2.1'; Size = 26517; Sha256 = '246041b6ecf9bc32d718a62c57877c78b5eb397b6467e74ed7ae2626ab189c30' }
         @{ Name = 'licenses/FFmpeg-LICENSE.md';       Size = 4352; Sha256 = 'e6dc72d5665a1ebd6dcc841de59278dad4ca77ecc47b03f1064a55c3e9ea8bb8' }
