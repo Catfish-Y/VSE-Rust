@@ -12,7 +12,7 @@
   - **质量档 `llama-server` / `openai`**：GLM-OCR Q4 本地 sidecar 或外部 OpenAI 兼容 API，网格拼图识别
 - **三种形态**：CLI（`hse.exe`）、HTTP API（`hse-server.exe`，axum）、桌面 GUI（Tauri 2 + Svelte 5）
 - **桌面 GUI**：可播放预览（播放/暂停/逐帧/进度条跳转，暂停时框选字幕区域；WebView2 不支持的编码自动降级 ffmpeg 抽帧）+ **设置中心**（20 项精度/速度参数，含中文影响说明，单项/全部可恢复默认；**GPU 按显卡名称选择**，不再手填设备序号）+ 结果条目点击回跳预览核对
-- **许可干净**：ffmpeg 为**本仓库自建的精简 LGPL 构建**（按 HSE 实际调用做组件白名单，约 20~30MB，原第三方全量包 265MB）；ONNX Runtime MIT；DirectML MIT；PP-OCRv6 Apache-2.0；GPLv2 的 VideoSubFinder 仅作可选外挂、不随包分发（见 `THIRD_PARTY_NOTICES.md`）
+- **许可干净**：ffmpeg 为**本仓库自建的精简 LGPL 构建**（按 HSE 实际调用做组件白名单，实测 **23.01MB**，原第三方全量包 265.62MB，缩减约 91%）；ONNX Runtime MIT；DirectML MIT；PP-OCRv6 Apache-2.0；GPLv2 的 VideoSubFinder 仅作可选外挂、不随包分发（见 `THIRD_PARTY_NOTICES.md`）
 
 ## 仓库结构
 

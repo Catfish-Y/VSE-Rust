@@ -27,13 +27,15 @@ v0.3.0 起不再使用第三方现成包，改为**本仓库按组件白名单�
 - 社区精简包（约 23MB）白名单不匹配：有的缺 `rawvideo` muxer（抽帧直接失败），
   有的缺 `subrip`/`movtext` 解码器（软字幕导出失败）。
 - 自建包只启用 HSE 实际调用的组件（容器 demuxer、视频/文字字幕解码器、
-  `fps`/`crop`/`scale`/`format` 滤镜、`rawvideo`/`srt` muxer），
-  关闭全部编码器（除 rawvideo/subrip）、网络协议、设备与特效滤镜。
+  `fps`/`crop`/`scale`/`format` 滤镜、`rawvideo`/`srt`/`webvtt` muxer），
+  关闭其余编码器（仅保留 rawvideo/subrip/srt/webvtt）、网络协议、设备与特效滤镜。
+  实测两个 exe 合计 **23.01MB**，相比上述全量包缩减约 **91%**。
 
 构建配方与源码锁定（**唯一事实来源**）：
 
 - `scripts/build-ffmpeg.sh` —— 完整 configure 行与组件白名单
 - `scripts/ffmpeg-versions.sh` —— 各组件版本、下载 URL、SHA256（FFmpeg 另做 GPG 验签）
+- `scripts/normalize-pe.py` —— 归零 PE 时间戳，使同配方构建逐字节可复现
 - `.github/workflows/ffmpeg.yml` —— 交叉编译 + Windows 功能冒烟 + 发布为独立 tag
 - 发布包内 `BUILD-INFO.txt` —— 随产物记录版本、源码 URL/SHA256 与完整 configure 行
 - 发布包内 `licenses/` —— FFmpeg LGPL 原文、dav1d/zlib/bzip2 许可原文
