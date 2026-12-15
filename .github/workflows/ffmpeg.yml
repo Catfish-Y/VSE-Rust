@@ -1,0 +1,203 @@
+name: FFmpeg (lean LGPL)
+
+# 构建 HSE 专用精简 LGPL FFmpeg，并把产物发布为本仓库的独立 tag。
+#
+# 为什么单独一个 workflow：
+#   FFmpeg 交叉编译约 10~20 分钟，而 Rust/前端每次 push 都要构建。
+#   把二者解耦后，日常 CI 只下载已发布的精简包（秒级），
+#   只有构建配方（scripts/build-ffmpeg.sh / ffmpeg-versions.sh）变更时才重编。
+#
+# 触发方式：
+#   1. 手动 workflow_dispatch（首次构建、换版本、改白名单后用）；
+#   2. push 到 main 且改动了构建配方 → 自动重编（产物 tag 由 Recipe 决定）。
+#
+# 产物发布后必须把日志里的字节数 + SHA256 回填 scripts/ffmpeg-asset.psd1，
+# 否则 fetch-ffmpeg.ps1 会拒绝下载（不放行未校验的二进制）。
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: "冒烟通过后发布为 GitHub Release（首次构建必须勾选）"
+        type: boolean
+        default: true
+  push:
+    branches: [main, master]
+    paths:
+      - "scripts/build-ffmpeg.sh"
+      - "scripts/ffmpeg-versions.sh"
+      - "scripts/smoke-ffmpeg.ps1"
+      - ".github/workflows/ffmpeg.yml"
+
+permissions:
+  contents: write
+
+jobs:
+  cross:
+    name: Cross-build (ubuntu → windows-x64)
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      archive: ${{ steps.meta.outputs.archive }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build deps
+        run: |
+          sudo apt-get update
+          # nasm 缺失会让 x86 汇编退化为纯 C（慢数倍）；ninja 供 dav1d 的 meson 用
+          sudo apt-get install -y --no-install-recommends \
+            build-essential nasm ninja-build pkg-config python3 python3-pip \
+            curl xz-utils tar gnupg ca-certificates
+
+      - name: Resolve recipe metadata
+        id: meta
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC1091
+          source scripts/ffmpeg-versions.sh
+          # Recipe 与 fetch 脚本的清单保持同一命名规则
+          recipe=$(grep -oP "Recipe\s*=\s*'\K[^']+" scripts/ffmpeg-asset.psd1)
+          archive=$(grep -oP "Archive\s*=\s*'\K[^']+" scripts/ffmpeg-asset.psd1)
+          tag="ffmpeg-${FFMPEG_VERSION}-${recipe}"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "archive=$archive" >> "$GITHUB_OUTPUT"
+          echo "构建目标: $tag / $archive"
+
+      # 源码与工具链下载量大（llvm-mingw 84MB + FFmpeg 12MB），缓存可省数分钟。
+      # key 绑定 versions 脚本内容：任一版本/SHA 变更即自动失效。
+      - name: Cache downloads & toolchain
+        uses: actions/cache@v4
+        with:
+          path: |
+            build/ffmpeg-cross/downloads
+            build/ffmpeg-cross/tools
+          key: ffmpeg-cross-${{ hashFiles('scripts/ffmpeg-versions.sh') }}
+
+      - name: Build lean FFmpeg
+        run: bash scripts/build-ffmpeg.sh dist/ffmpeg
+
+      # Linux 侧只能做 PE 静态自检（脚本内已做）；这里额外打印回填所需的清单，
+      # 便于人工/后续步骤直接抄进 scripts/ffmpeg-asset.psd1。
+      - name: Print manifest values (回填用)
+        run: |
+          set -euo pipefail
+          cd dist/ffmpeg
+          echo "===== 回填 scripts/ffmpeg-asset.psd1 的 Files 条目 ====="
+          for f in ffmpeg.exe ffprobe.exe BUILD-INFO.txt \
+                   licenses/FFmpeg-COPYING.LGPLv2.1 licenses/FFmpeg-LICENSE.md \
+                   licenses/dav1d-COPYING licenses/zlib-LICENSE licenses/bzip2-LICENSE; do
+            size=$(stat -c%s "$f")
+            sha=$(sha256sum "$f" | cut -d' ' -f1)
+            printf "        @{ Name = '%s'; Size = %s; Sha256 = '%s' }\n" "$f" "$size" "$sha"
+          done
+
+      - name: Package archive
+        run: |
+          set -euo pipefail
+          cd dist/ffmpeg
+          zip -9 -r "../${{ steps.meta.outputs.archive }}" \
+            ffmpeg.exe ffprobe.exe BUILD-INFO.txt licenses
+          cd ..
+          sha256sum "${{ steps.meta.outputs.archive }}" | tee "${{ steps.meta.outputs.archive }}.sha256"
+          ls -l "${{ steps.meta.outputs.archive }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ffmpeg-lean-cross
+          path: |
+            dist/${{ steps.meta.outputs.archive }}
+            dist/${{ steps.meta.outputs.archive }}.sha256
+          retention-days: 14
+          if-no-files-found: error
+
+  smoke:
+    name: Smoke on Windows (真实功能验证)
+    runs-on: windows-latest
+    needs: cross
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: ffmpeg-lean-cross
+          path: dl
+
+      - name: Extract lean build
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force dist/ffmpeg | Out-Null
+          Expand-Archive -Path "dl/${{ needs.cross.outputs.archive }}" -DestinationPath dist/ffmpeg -Force
+          Get-ChildItem -Recurse dist/ffmpeg | ForEach-Object { Write-Host $_.FullName }
+
+      # 精简包没有编码器，造不出测试样本，必须另备一个完整版 ffmpeg。
+      # 这里用官方 BtbN LGPL 构建（只取 ffmpeg.exe，不进发布包）。
+      - name: Fetch full ffmpeg (仅用于生成测试样本)
+        shell: pwsh
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          $url = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-lgpl.zip"
+          Invoke-WebRequest -Uri $url -OutFile full.zip -TimeoutSec 900
+          Expand-Archive full.zip -DestinationPath full-tmp
+          $ff = Get-ChildItem -Recurse full-tmp -Filter ffmpeg.exe | Select-Object -First 1
+          if (-not $ff) { throw "未找到完整版 ffmpeg.exe" }
+          New-Item -ItemType Directory -Force ci-assets | Out-Null
+          Copy-Item $ff.FullName ci-assets/ffmpeg-full.exe
+
+      # 关键门禁：字节数精确匹配 + 字幕内容往返一致 + 许可与体积检查。
+      # 精简包最容易出的问题（缺 rawvideo muxer / 缺字幕解码器）都在这里暴露。
+      - name: Functional smoke (HSE 全部调用形态)
+        shell: pwsh
+        run: |
+          ./scripts/smoke-ffmpeg.ps1 -Dir dist/ffmpeg -FfmpegForFixtures ci-assets/ffmpeg-full.exe
+          if ($LASTEXITCODE -ne 0) { throw "FFmpeg 功能冒烟失败" }
+
+      - name: Upload verified archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: ffmpeg-lean-verified
+          path: |
+            dl/${{ needs.cross.outputs.archive }}
+            dl/${{ needs.cross.outputs.archive }}.sha256
+          retention-days: 14
+          if-no-files-found: error
+
+  publish:
+    name: Publish lean FFmpeg release
+    runs-on: ubuntu-latest
+    needs: [cross, smoke]
+    # 手动触发看 inputs.publish；配方变更 push 触发时默认发布
+    if: >-
+      github.event_name == 'push' ||
+      (github.event_name == 'workflow_dispatch' && inputs.publish)
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: ffmpeg-lean-verified
+          path: dist
+
+      - name: Publish
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.cross.outputs.tag }}
+          name: ${{ needs.cross.outputs.tag }}
+          files: |
+            dist/${{ needs.cross.outputs.archive }}
+            dist/${{ needs.cross.outputs.archive }}.sha256
+          body: |
+            HSE 专用精简 LGPL FFmpeg 构建（Windows x64，静态链接，无第三方 DLL 依赖）。
+
+            - 构建配方：`scripts/build-ffmpeg.sh` + `scripts/ffmpeg-versions.sh`
+            - 已在 Windows runner 上通过功能冒烟（`scripts/smoke-ffmpeg.ps1`）：
+              ffprobe JSON 元数据、seek 单帧、fps+crop+scale 顺序帧流（字节数精确匹配）、
+              mov_text/subrip → SRT 导出（含中文与时间戳往返）、许可与体积门禁。
+            - 许可：LGPL-2.1-or-later；静态链接 dav1d(BSD-2)、zlib(zlib License)、bzip2(BSD-like)。
+              归档内 `licenses/` 附全部许可原文，`BUILD-INFO.txt` 附源码 URL、SHA256 与完整 configure 行。
+
+            **使用方式**：把本资产的字节数与 SHA256 回填 `scripts/ffmpeg-asset.psd1`，
+            之后 CI / Release / 本地均可用 `scripts/fetch-ffmpeg.ps1` 拉取并校验。
+          prerelease: false
+          make_latest: false

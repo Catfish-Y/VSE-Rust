@@ -32,9 +32,15 @@ pub struct FrameRecord {
     pub has_subtitle: bool,
     #[serde(default)]
     pub watermark_overlap: bool,
-    /// cleared_text_images 下的文件名（has_subtitle=true 时存在）
+    /// `detection/source_frames/` 下的**彩色原帧 ROI 图**文件名
+    /// （has_subtitle=true 时存在）。v0.3.0 起由此前的二值掩码改为原帧：
+    /// M2 去重与 M4 OCR 均消费此图，保留笔画灰度/抗锯齿/字幕颜色。
     #[serde(default)]
     pub image: Option<String>,
+    /// 前景像素占比（0~1），M1 背景差分统计。
+    /// v0.3.0 新增：供 M2 判断文字区域密度，辅助去重与短闪判定。
+    #[serde(default)]
+    pub fg_ratio: f64,
 }
 
 /// 条带索引（strips/strips.json，FR-M2-04）

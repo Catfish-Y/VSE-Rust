@@ -1,7 +1,9 @@
 // 设置中心：字段定义（含默认值、含义与对识别的影响说明）。
 // 默认值与 Rust 端 default_settings 命令同源；启动时以后端返回值覆盖。
 
-export const SETTINGS_KEY = "hse.settings.v2";
+// v3：GPU 由序号改为按名称选择（onnxGpuName），并新增图像增强项。
+// 键名升版使旧存储自然失效，避免残留 onnxGpuId 与新字段语义冲突。
+export const SETTINGS_KEY = "hse.settings.v3";
 
 // group: hardware | recognition | detection | strip | post
 export const SETTING_DEFS = [
@@ -17,9 +19,12 @@ export const SETTING_DEFS = [
     help: "GPU 经 DirectML 调用 DirectX 12 显卡（NVIDIA/AMD/Intel 均可），识别速度通常提升数倍到数十倍；无可用 GPU 时自动回退 CPU，不影响结果精度。",
   },
   {
-    key: "onnxGpuId", group: "hardware", label: "GPU 序号", type: "number",
-    default: 0, min: 0, max: 15, step: 1,
-    help: "多显卡机器指定用哪块卡（DXGI 适配器序，0=系统默认显卡，通常即独显）。序号无效时回退默认设备。单显卡保持 0。",
+    // v0.3.0：按**显卡名称**选择，选项由后端 list_gpus（DXGI 枚举）动态填充。
+    // 名称比序号稳定：插拔显卡/驱动更新会改变 DXGI 序号，名称不变。
+    key: "onnxGpuName", group: "hardware", label: "使用哪块显卡", type: "gpu",
+    default: "",
+    dynamic: true, // 选项运行时从 list_gpus 获取，不写死
+    help: "列出本机可用显卡的名称供选择（多显卡机器建议选独立显卡，速度更快）。留空=自动选第一块可用显卡。所选显卡不可用时自动回退，不影响结果精度。",
   },
   {
     key: "onnxIntraThreads", group: "hardware", label: "CPU 推理线程数", type: "number",
@@ -87,12 +92,12 @@ export const SETTING_DEFS = [
   {
     key: "phashThreshold", group: "strip", label: "去重感知哈希阈值", type: "number",
     default: 10, min: 0, max: 32, step: 1,
-    help: "相邻帧哈希汉明距离≤该值视为同一句。调大→更多帧被合并（少识别、快），但相邻相似句可能被并掉；调小→更敏感（多识别、慢）。",
+    help: "相邻帧哈希汉明距离≤该值视为同一句。调大→更多帧被合并（少识别、快），但相邻相似句可能被并掉；调小→更敏感（多识别、慢）。v0.3.0 起只在字幕文字区域比较，背景变化不干扰。",
   },
   {
     key: "ssimThreshold", group: "strip", label: "去重结构相似度阈值", type: "number",
     default: 0.88, min: 0.5, max: 0.99, step: 0.01,
-    help: "结构相似度≥该值也视为同一句（哈希的兜底）。调低→合并更激进；调高→更保守。两句不同字幕被合并成一条时调高。",
+    help: "结构相似度≥该值也视为同一句（哈希的兜底）。调低→合并更激进；调高→更保守。两句不同字幕被合并成一条时调高。v0.3.0 起只统计字幕文字区域，画面背景运动不再影响判定。",
   },
   {
     key: "maxOcrImageWidth", group: "strip", label: "识别图最大宽度(px)", type: "number",

@@ -394,15 +394,22 @@ fn create_session(model_path: &Path, cfg: &OnnxConfig) -> Result<(Session, bool)
 
     #[cfg(feature = "directml")]
     if want_gpu {
+        // v0.3.0：按 GPU 名称解析 DXGI 序号（名称比序号稳定），
+        // 名称缺失/失配时回退 gpu_id，再回退首个非软件适配器。
+        let (device_id, device_name) = crate::gpu::resolve_device_id(cfg.gpu_id, cfg.gpu_name.as_deref());
         let dml = ort::execution_providers::DirectMLExecutionProvider::default()
-            .with_device_id(cfg.gpu_id.max(0));
+            .with_device_id(device_id);
         match builder().and_then(|b| b.with_execution_providers([dml.build()])) {
             Ok(b) => match b.commit_from_file(model_path) {
                 Ok(s) => {
-                    tracing::info!(gpu_id = cfg.gpu_id, "DirectML GPU 会话已建立");
+                    tracing::info!(
+                        gpu_id = device_id,
+                        gpu = device_name.as_deref().unwrap_or("未知适配器"),
+                        "DirectML GPU 会话已建立"
+                    );
                     return Ok((s, true));
                 }
-                Err(e) => tracing::warn!(error = %e, gpu_id = cfg.gpu_id, "DML 会话创建失败，回退 CPU"),
+                Err(e) => tracing::warn!(error = %e, gpu_id = device_id, "DML 会话创建失败，回退 CPU"),
             },
             Err(e) => tracing::warn!(error = %e, "DML EP 注册失败，回退 CPU"),
         }
@@ -510,20 +517,21 @@ impl OnnxRecognizer {
         }
     }
 
-    /// det：灰度条带 → 文本框（源图坐标，阅读顺序）。
-    /// `params_override` / `dims_override` 供低置信度重试传入更宽松参数。
+    /// det：**彩色**条带 → 文本框（源图坐标，阅读顺序）。
+    /// v0.3.0：输入由灰度改为 RGB HWC，真彩色更贴合 PP-OCRv6 训练分布。
+    /// `params` / `dims` 供低置信度重试传入更宽松参数与更大输入。
     fn detect_with(
         &mut self,
-        gray: &[u8],
+        rgb: &[u8],
         w: usize,
         h: usize,
         params: &DetParams,
         dims: (u32, u32),
     ) -> Result<Vec<([geom::Pt; 4], f64)>> {
         let (rw, rh) = dims;
-        // 灰度单通道缩放 → CHW 三通道复制+归一化一步完成（零中间缓冲）
-        let resized = imgops::resize_hwc(gray, w, h, 1, rw as usize, rh as usize);
-        let input = imgops::det_normalize_chw_gray(&resized, rw as usize, rh as usize);
+        // RGB 三通道缩放 → CHW + ImageNet 归一化
+        let resized = imgops::resize_hwc(rgb, w, h, 3, rw as usize, rh as usize);
+        let input = imgops::det_normalize_chw(&resized, rw as usize, rh as usize);
 
         let tensor = Value::from_array((vec![1usize, 3, rh as usize, rw as usize], input))
             .map_err(|e| HseError::Image(format!("det 张量构造失败: {e}")))?;
@@ -547,12 +555,13 @@ impl OnnxRecognizer {
         Ok(boxes)
     }
 
-    /// rec：批量识别裁剪图，返回 (text, confidence) 顺序与输入一致。
+    /// rec：批量识别**彩色**裁剪图，返回 (text, confidence) 顺序与输入一致。
+    /// crops 元素为 (RGB HWC 数据, w, h)。
     fn recognize_crops(&mut self, crops: &[(Vec<u8>, usize, usize)]) -> Result<Vec<(String, f64)>> {
         let mut results = Vec::with_capacity(crops.len());
         for chunk in crops.chunks(self.rec_batch) {
             // 每图目标宽（保持纵横比、高 48），批内统一补到最大宽；
-            // 灰度→CHW 张量一步完成（零中间拷贝）
+            // RGB→CHW 张量一步完成（零中间拷贝）
             let widths: Vec<(usize, usize)> = chunk.iter().map(|(_, cw, ch)| {
                 let (cw, ch) = ((*cw).max(1), (*ch).max(1));
                 let target_w = rec_target_width(cw, ch);
@@ -561,7 +570,7 @@ impl OnnxRecognizer {
             }).collect();
             let max_w = widths.iter().map(|&(_, tw)| tw).max().unwrap_or(REC_IMG_W);
             let n = chunk.len();
-            let batch = imgops::rec_batch_gray_to_chw(chunk, REC_IMG_H, max_w, &widths);
+            let batch = imgops::rec_batch_rgb_to_chw(chunk, REC_IMG_H, max_w, &widths);
             let tensor = Value::from_array((vec![n, 3, REC_IMG_H, max_w], batch))
                 .map_err(|e| HseError::Image(format!("rec 张量构造失败: {e}")))?;
             let outputs = self.rec.run(ort::inputs!["x" => tensor])
@@ -592,17 +601,17 @@ impl OnnxRecognizer {
         Ok(results)
     }
 
-    /// 文本框 → 裁剪 → 批量 rec → 拼接文本 + 平均置信度。
-    fn rec_boxes(&mut self, gray: &[u8], w: usize, h: usize, boxes: &[([geom::Pt; 4], f64)]) -> Result<(String, f64)> {
+    /// 文本框 → 彩色裁剪 → 批量 rec → 拼接文本 + 平均置信度。
+    fn rec_boxes(&mut self, rgb: &[u8], w: usize, h: usize, boxes: &[([geom::Pt; 4], f64)]) -> Result<(String, f64)> {
         if boxes.is_empty() {
             return Ok((String::new(), 0.0));
         }
         let mut crops = Vec::new();
         for (quad, _) in boxes {
-            match geom::crop_rotate(gray, w, h, quad) {
+            match geom::crop_rotate_rgb(rgb, w, h, quad) {
                 Some(c) => crops.push(c),
-                // 退化框占位（白底，避免黑块被误识别），保持索引对齐
-                None => crops.push((vec![255u8; 1], 1, 1)),
+                // 退化框占位（中性灰 1x1，避免纯色块被误识别），保持索引对齐
+                None => crops.push((vec![128u8; 3], 1, 1)),
             }
         }
         let texts = self.recognize_crops(&crops)?;
@@ -620,13 +629,13 @@ impl OnnxRecognizer {
         Ok((joined, conf))
     }
 
-    /// 单张灰度条带 → 拼接文本 + 平均置信度。
+    /// 单张**彩色**条带 → 拼接文本 + 平均置信度。
     /// 低置信度时用更宽松 det 阈值 + 更大输入重试一次，取置信度更高结果。
-    fn recognize_gray(&mut self, gray: &[u8], w: usize, h: usize) -> Result<(String, f64)> {
+    fn recognize_rgb(&mut self, rgb: &[u8], w: usize, h: usize) -> Result<(String, f64)> {
         let dims = self.det_dims(w, h);
         let params = self.det_params;
-        let boxes = self.detect_with(gray, w, h, &params, dims)?;
-        let (text, conf) = self.rec_boxes(gray, w, h, &boxes)?;
+        let boxes = self.detect_with(rgb, w, h, &params, dims)?;
+        let (text, conf) = self.rec_boxes(rgb, w, h, &boxes)?;
 
         let need_retry = self.retry_low_conf
             && (boxes.is_empty() || conf < self.review_threshold);
@@ -646,8 +655,8 @@ impl OnnxRecognizer {
         if dims2 == dims && p2 == params {
             return Ok((text, conf));
         }
-        let boxes2 = self.detect_with(gray, w, h, &p2, dims2)?;
-        let (text2, conf2) = self.rec_boxes(gray, w, h, &boxes2)?;
+        let boxes2 = self.detect_with(rgb, w, h, &p2, dims2)?;
+        let (text2, conf2) = self.rec_boxes(rgb, w, h, &boxes2)?;
         if conf2 > conf || (text.is_empty() && !text2.is_empty()) {
             tracing::debug!(conf1 = conf, conf2 = conf2, "低置信度重试取得更优结果");
             Ok((text2, conf2))
@@ -666,14 +675,16 @@ impl Recognizer for OnnxRecognizer {
                 "onnx 引擎仅支持逐条带（1x1）模式，请保持 grid.enabled=false（runtime=onnx 时流水线自动设置）".into(),
             ));
         }
+        // v0.3.0：保留真彩色（此前 to_luma8 丢弃颜色信息）。
+        // 灰度 PNG 输入时 to_rgb8 会三通道复制，行为与旧版等价，向后兼容。
         let img = image::load_from_memory(image_png)
             .map_err(|e| HseError::Image(format!("条带 PNG 解码失败: {e}")))?
-            .to_luma8();
+            .to_rgb8();
         let (w, h) = (img.width() as usize, img.height() as usize);
         if w == 0 || h == 0 {
             return Ok(vec![CellText { row: 1, col: 1, text: String::new(), confidence: None }]);
         }
-        let (text, conf) = self.recognize_gray(img.as_raw(), w, h)?;
+        let (text, conf) = self.recognize_rgb(img.as_raw(), w, h)?;
         // 先算 confidence 再 move text：否则 text 被移入结构体后
         // 同一表达式里再借用判空会触发 E0382（borrow of moved value）。
         let confidence = if text.is_empty() { None } else { Some(conf.clamp(0.0, 1.0)) };
@@ -871,20 +882,21 @@ mod integration {
         let mut rec = OnnxRecognizer::new(&cfg)
             .expect("引擎构建失败：检查 ORT_DYLIB_PATH / HSE_ONNX_MODEL_DIR");
 
-        // 720x60 白底，中央画两条黑横带（模拟两行文字的笔画区域）
+        // 720x60 **彩色**深底，中央画两条亮色横带（模拟两行字幕笔画区域）。
+        // v0.3.0：冒烟图改为彩色，与 M1→M2→M4 真实链路一致。
         let (w, h) = (720usize, 60usize);
-        let mut img = image::GrayImage::from_pixel(w as u32, h as u32, image::Luma([255u8]));
+        let mut img = image::RgbImage::from_pixel(w as u32, h as u32, image::Rgb([28u8, 32, 40]));
         for y in 10..22 {
             for x in 60..660 {
                 if (x / 7 + y) % 3 != 0 { // 断续笔画，避免实心块被 DB 判为背景纹理
-                    img.put_pixel(x, y, image::Luma([20u8]));
+                    img.put_pixel(x, y, image::Rgb([245u8, 245, 235]));
                 }
             }
         }
         for y in 36..48 {
             for x in 100..620 {
                 if (x / 5 + y) % 3 != 0 {
-                    img.put_pixel(x, y, image::Luma([20u8]));
+                    img.put_pixel(x, y, image::Rgb([250u8, 220, 90])); // 黄字，验证颜色通道保真
                 }
             }
         }
@@ -909,7 +921,7 @@ mod integration {
     fn onnx_blank_strip() {
         let cfg = cfg_from_env();
         let mut rec = OnnxRecognizer::new(&cfg).expect("引擎构建失败");
-        let img = image::GrayImage::from_pixel(720, 60, image::Luma([255u8]));
+        let img = image::RgbImage::from_pixel(720, 60, image::Rgb([255u8, 255, 255]));
         let mut png: Vec<u8> = Vec::new();
         img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
         let cells = rec.recognize(&png, 1, 1).expect("空白条带不应报错");

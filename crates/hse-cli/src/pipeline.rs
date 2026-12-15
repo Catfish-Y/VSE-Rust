@@ -33,13 +33,16 @@ pub fn run(cfg: &Config, wd: &WorkDir) -> Result<String> {
 
     // 配置指纹：检测/条带参数影响 M1+，识别/网格/后处理参数影响 M3+。
     // v0.2.0 扩展覆盖精度相关参数，防止改参数后续跑复用旧缓存。
+    // v0.3.0 加 imgsrc 版本标记：图像链路由二值掩码改为彩色原帧，
+    // 旧工作目录的 cleared_text_images 是掩码、无 source_frames，
+    // 必须强制重跑 M1+，否则会把掩码当原帧喂给 OCR（静默劣化）。
     let det_hash = format!(
-        "roi={:?};sfps={};pad={};minh={};pw={}",
+        "imgsrc=rgb-v3;roi={:?};sfps={};pad={};minh={};pw={}",
         cfg.detection.roi, cfg.detection.search_fps, cfg.detection.roi_padding,
         cfg.detection.min_band_height, cfg.detection.probe_frame_width,
     );
     let strip_hash = format!(
-        "sfps={};ph={};ssim={};cells={};mw={};mf={}",
+        "dedup=fg-masked-v3;sfps={};ph={};ssim={};cells={};mw={};mf={}",
         cfg.strip.fps, cfg.strip.phash_threshold, cfg.strip.ssim_threshold,
         cfg.strip.cells_per_row, cfg.strip.max_ocr_image_width, cfg.strip.max_frames_per_strip,
     );
@@ -144,8 +147,9 @@ pub fn run(cfg: &Config, wd: &WorkDir) -> Result<String> {
         wd.load_json(&wd.strips_json())?
     } else {
         mf.start(Stage::M2)?;
+        // v0.3.0：原帧目录（彩色，送 OCR）+ 掩码目录（仅前景加权去重）
         let (set, stats) = hse_strip::build_strips(
-            &frames, &wd.cleared_images(), &cfg.strip, wd,
+            &frames, &wd.source_frames(), &wd.cleared_images(), &cfg.strip, wd,
             |p| { let _ = mf.set_progress(Stage::M2, p); },
         ).map_err(|e| { let _ = mf.fail(Stage::M2, &e.to_string()); e })?;
         tracing::info!(dedup_ratio = 1.0 - stats.kept_frames as f64 / stats.input_frames.max(1) as f64, "去重统计");

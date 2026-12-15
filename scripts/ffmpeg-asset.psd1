@@ -1,0 +1,36 @@
+﻿# HSE 专用精简 LGPL FFmpeg 产物清单 —— CI / Release / 本地准备的唯一事实来源。
+#
+# 与 scripts/models.psd1 同一套思路：URL + 字节数 + SHA256 集中锁定，避免多处漂移。
+#
+# 产物由 .github/workflows/ffmpeg.yml 交叉编译、在 Windows 上冒烟通过后发布，
+# tag 形如 ffmpeg-9.1-hse1；构建配方见 scripts/build-ffmpeg.sh。
+#
+# 注意：Import-PowerShellDataFile 只接受"纯数据"字面量，注释必须放在哈希表之外
+# （表内注释在 Windows PowerShell 5.1 下会导致解析失败，已实测）。
+#
+# ⚠️ 首次构建后必须回填 Size / Sha256（workflow 会打印实测值）。
+#    在回填之前 fetch-ffmpeg.ps1 会明确拒绝下载，而不是放行未校验的二进制。
+#
+# Recipe：构建配方版本，白名单或 configure 变更时递增（hse1 → hse2 …），
+#         与上游 FFmpeg 版本号解耦，便于同一 FFmpeg 版本多次修订。
+# Size = 0 / Sha256 = '' 表示"尚未回填"。
+# MaxTotalMB：两个 exe 合计体积上限，超过即视为白名单失效
+#             （现状 BtbN 全量静态 265MB；精简目标 < 40MB，余量到 60MB）。
+@{
+    Recipe     = 'hse1'
+    Upstream   = '9.1'
+    Tag        = 'ffmpeg-9.1-hse1'
+    BaseUrl    = 'https://github.com/Catfish-Y/VSE-Rust/releases/download/ffmpeg-9.1-hse1'
+    Archive    = 'hse-ffmpeg-9.1-win64-lgpl.zip'
+    MaxTotalMB = 60
+    Files      = @(
+        @{ Name = 'ffmpeg.exe';                       Size = 0; Sha256 = '' }
+        @{ Name = 'ffprobe.exe';                      Size = 0; Sha256 = '' }
+        @{ Name = 'BUILD-INFO.txt';                   Size = 0; Sha256 = '' }
+        @{ Name = 'licenses/FFmpeg-COPYING.LGPLv2.1'; Size = 0; Sha256 = '' }
+        @{ Name = 'licenses/FFmpeg-LICENSE.md';       Size = 0; Sha256 = '' }
+        @{ Name = 'licenses/dav1d-COPYING';           Size = 0; Sha256 = '' }
+        @{ Name = 'licenses/zlib-LICENSE';            Size = 0; Sha256 = '' }
+        @{ Name = 'licenses/bzip2-LICENSE';           Size = 0; Sha256 = '' }
+    )
+}

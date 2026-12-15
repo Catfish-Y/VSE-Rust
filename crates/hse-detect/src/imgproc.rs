@@ -1,5 +1,14 @@
 //! 纯 Rust 图像算法：Otsu、积分图自适应阈值、3x3 中值、CLAHE、轻锐化。
-//! 对应 FR-M1-04 自研清理链：灰度 → CLAHE → 自适应二值化 → 中值滤波 → 锐化。
+//!
+//! ## v0.3.0 定位澄清（重要）
+//! 主路径**不做二值化**：M1 落盘彩色原帧供 OCR，掩码仅用于检测判定与去重加权。
+//! 此前的 `clean_text_image`（CLAHE→自适应二值化→中值→锐化）从未被任何
+//! 主路径调用，且其第二步就把图二值化 —— 接入它只会继续丢失笔画灰度信息，
+//! 故**删除该函数**，避免误导后续维护者以为"清理链没生效"是缺陷。
+//!
+//! 保留并新增的是**保灰度增强** `enhance_text_image`（CLAHE + 轻锐化，不二值化），
+//! 作为可选增强供低对比度字幕场景使用；`otsu` / `adaptive_threshold` 保留为
+//! 通用工具与单测基准（掩码生成用的是背景差分，不是它们）。
 
 use image::GrayImage;
 
@@ -183,14 +192,17 @@ pub fn sharpen(gray: &GrayImage, amount: f64) -> GrayImage {
     out
 }
 
-/// FR-M1-04 自研清理链（备用路径，主路径为 native 背景差分）。
-pub fn clean_text_image(gray: &GrayImage) -> GrayImage {
-    let enhanced = clahe(gray, 8, 2.0);
-    // 窗口自适应：不超过图像短边（奇数）
-    let win = (gray.width().min(gray.height()) / 2).max(3) | 1;
-    let bin = adaptive_threshold(&enhanced, win.min(31), 8);
-    let denoised = median3(&bin);
-    sharpen(&denoised, 0.4)
+/// 保灰度文字增强（v0.3.0）：CLAHE 局部对比度拉伸 + 轻锐化，**不二值化**。
+///
+/// 与被删除的 `clean_text_image` 的关键区别：跳过自适应二值化，
+/// 保留笔画灰度过渡与抗锯齿边缘 —— 这是 OCR 精度所依赖的信息。
+/// 适用于低对比度/淡色字幕；对已经清晰的字幕收益有限，故默认不启用。
+///
+/// `clip_limit` 建议 1.5~3.0（越大对比越强但噪声放大），
+/// `sharp_amount` 建议 0.2~0.5（越大越锐但易产生振铃）。
+pub fn enhance_text_image(gray: &GrayImage, clip_limit: f64, sharp_amount: f64) -> GrayImage {
+    let enhanced = clahe(gray, 8, clip_limit.clamp(1.0, 8.0));
+    sharpen(&enhanced, sharp_amount.clamp(0.0, 1.0))
 }
 
 #[cfg(test)]
@@ -234,5 +246,36 @@ mod tests {
     fn clahe_bounds() {
         let out = clahe(&synth(), 4, 2.0);
         assert_eq!(out.dimensions(), (64, 64));
+    }
+
+    #[test]
+    fn enhance_preserves_grayscale_not_binary() {
+        // 渐变灰阶输入：增强后必须仍是多灰阶（不得被二值化）
+        let mut img = GrayImage::new(64, 16);
+        for y in 0..16 {
+            for x in 0..64 {
+                img.put_pixel(x, y, image::Luma([(x * 4) as u8]));
+            }
+        }
+        let out = enhance_text_image(&img, 2.0, 0.4);
+        assert_eq!(out.dimensions(), (64, 16));
+        let mut distinct = std::collections::HashSet::new();
+        for p in out.pixels() { distinct.insert(p.0[0]); }
+        // 实测 13 个灰阶（输入 64 阶 → CLAHE 11 阶 → 锐化 13 阶）。
+        // 断言取 >8 而非 ==13：CLAHE 分块直方图均衡本身会合并灰阶，
+        // 具体阶数随 tiles/clip 实现细节浮动，这里只锁"未被二值化"这一语义。
+        assert!(distinct.len() > 8, "增强不应二值化，实得 {} 个灰阶", distinct.len());
+        // 二值化只会产生 ≤2 个灰阶，额外锁死上界语义
+        assert!(distinct.len() > 2);
+    }
+
+    #[test]
+    fn enhance_clamps_params() {
+        let img = synth();
+        // 越界参数应被 clamp 而非 panic
+        let a = enhance_text_image(&img, 0.0, -1.0);
+        let b = enhance_text_image(&img, 99.0, 99.0);
+        assert_eq!(a.dimensions(), (64, 64));
+        assert_eq!(b.dimensions(), (64, 64));
     }
 }

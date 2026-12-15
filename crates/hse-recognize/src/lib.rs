@@ -8,6 +8,7 @@
 
 pub mod dict;
 pub mod geom;
+pub mod gpu;
 pub mod imgops;
 pub mod onnx;
 pub mod openai;

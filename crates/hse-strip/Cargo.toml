@@ -7,5 +7,7 @@ repository.workspace = true
 
 [dependencies]
 hse-core.workspace = true
+# v0.3.0：复用 hse-video 的 BT.601 灰度转换（与 M1 差分同源，避免两处系数漂移）
+hse-video.workspace = true
 tracing.workspace = true
 image.workspace = true

@@ -1,6 +1,8 @@
 //! 纯 Rust 图像操作（M-C1）：det/rec 预处理所需的缩放与张量化。
-//! 灰度条带 → RGB 三通道复制（PP-OCR 模型按 BGR 训练，灰度复制三通道
-//! 与 VSE 灰度流水线行为一致）。
+//!
+//! v0.3.0：主路径改为**真彩色 RGB**（M1 落盘原帧 → M2 条带 → 此处）。
+//! PP-OCRv6 在自然彩色图上训练，真彩色输入比"灰度复制三通道"更贴合训练分布。
+//! 灰度版函数保留：VLM 档与单测参照路径仍需要，且作为彩色路径的数值基准。
 
 /// 双线性缩放任意图（通道交错 HWC）。返回新缓冲。
 pub fn resize_hwc(src: &[u8], w: usize, h: usize, c: usize, nw: usize, nh: usize) -> Vec<u8> {
@@ -134,6 +136,52 @@ pub fn rec_batch_gray_to_chw(
     batch
 }
 
+/// rec 批量预处理（**真彩色**版，v0.3.0 主路径）：
+/// RGB 裁剪图直接写入统一批张量 (N, 3, H, max_w)。
+/// 每图按纵横比缩放到高 H、宽 resized_w，右侧零填充（np.zeros 语义）。
+/// 三通道各自独立双线性采样，保留字幕颜色与描边对比。
+pub fn rec_batch_rgb_to_chw(
+    crops: &[(Vec<u8>, usize, usize)], // (RGB HWC 数据, w, h)
+    img_h: usize,
+    max_w: usize,
+    widths: &[(usize, usize)], // 每图 (resized_w, target_w)
+) -> Vec<f32> {
+    let n = crops.len();
+    let plane = img_h * max_w;
+    let mut batch = vec![0f32; n * 3 * plane];
+    for (i, ((img, cw, ch), &(rw, _tw))) in crops.iter().zip(widths).enumerate() {
+        let (cw, ch) = ((*cw).max(1), (*ch).max(1));
+        debug_assert_eq!(img.len(), cw * ch * 3);
+        let sx = cw as f64 / rw as f64;
+        let sy = ch as f64 / img_h as f64;
+        for y in 0..img_h {
+            let fy = ((y as f64 + 0.5) * sy - 0.5).clamp(0.0, ch as f64 - 1.0);
+            let y0 = fy.floor() as usize;
+            let y1 = (y0 + 1).min(ch - 1);
+            let wy = fy - y0 as f64;
+            for x in 0..rw {
+                let fx = ((x as f64 + 0.5) * sx - 0.5).clamp(0.0, cw as f64 - 1.0);
+                let x0 = fx.floor() as usize;
+                let x1 = (x0 + 1).min(cw - 1);
+                let wx = fx - x0 as f64;
+                let i00 = (y0 * cw + x0) * 3;
+                let i01 = (y0 * cw + x1) * 3;
+                let i10 = (y1 * cw + x0) * 3;
+                let i11 = (y1 * cw + x1) * 3;
+                let off = i * 3 * plane + y * max_w + x;
+                for c in 0..3 {
+                    let v = img[i00 + c] as f64 * (1.0 - wx) * (1.0 - wy)
+                        + img[i01 + c] as f64 * wx * (1.0 - wy)
+                        + img[i10 + c] as f64 * (1.0 - wx) * wy
+                        + img[i11 + c] as f64 * wx * wy;
+                    batch[off + c * plane] = (((v / 255.0) - 0.5) / 0.5) as f32;
+                }
+            }
+        }
+    }
+    batch
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -180,6 +228,37 @@ mod tests {
         }
         // 填充区为 0
         assert_eq!(batch[48 * 320 - 1], 0.0);
+    }
+
+    #[test]
+    fn rec_batch_rgb_matches_single_path() {
+        // 彩色批量直写路径与单图 resize+normalize 路径数值一致
+        let crop: Vec<u8> = (0..20 * 6 * 3).map(|i| (i * 7 % 256) as u8).collect();
+        let crops = vec![(crop.clone(), 20usize, 6usize)];
+        let rw = 160usize; // 20/6*48=160
+        let tw = 320usize;
+        let batch = rec_batch_rgb_to_chw(&crops, 48, 320, &[(rw, tw)]);
+        let resized = resize_hwc(&crop, 20, 6, 3, rw, 48);
+        let reference = rec_normalize_chw_padded(&resized, rw, 48, tw);
+        assert_eq!(batch.len(), reference.len());
+        for (a, b) in batch.iter().zip(&reference) {
+            assert!((a - b).abs() < 2.0 / 255.0, "a={a} b={b}");
+        }
+        assert_eq!(batch[48 * 320 - 1], 0.0); // 填充区为 0
+    }
+
+    #[test]
+    fn rec_batch_rgb_preserves_color_difference() {
+        // 纯红 vs 纯绿裁剪：三通道必须不同（灰度复制版会三通道相同）
+        let red = vec![255u8, 0, 0];
+        let green = vec![0u8, 255, 0];
+        let crops = vec![(red, 1usize, 1usize), (green, 1usize, 1usize)];
+        let batch = rec_batch_rgb_to_chw(&crops, 1, 1, &[(1, 1), (1, 1)]);
+        // n=2, plane=1 → 布局 [img0_ch0, img0_ch1, img0_ch2, img1_ch0, ...]
+        assert!((batch[0] - 1.0).abs() < 1e-6);  // red ch0
+        assert!((batch[1] + 1.0).abs() < 1e-6);  // red ch1
+        assert!((batch[3] + 1.0).abs() < 1e-6);  // green ch0
+        assert!((batch[4] - 1.0).abs() < 1e-6);  // green ch1
     }
 
     #[test]

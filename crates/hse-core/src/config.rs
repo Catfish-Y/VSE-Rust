@@ -231,8 +231,15 @@ pub struct OnnxConfig {
     pub device: String,
     /// DirectML 设备序号（DXGI 适配器枚举序，0 = 默认适配器）。
     /// 多显卡机器可指定独显；序号无效时回退默认设备并告警。
+    /// v0.3.0：优先用 gpu_name 匹配，本字段退化为兼容/兜底。
     #[serde(default)]
     pub gpu_id: i32,
+    /// GPU 友好名称（如 "NVIDIA GeForce GTX 1070 with Max-Q Design"）。
+    /// v0.3.0 新增：UI 按名称选择而非序号——名称比序号稳定
+    /// （插拔显卡/驱动更新会改变 DXGI 序号，名称不变）。
+    /// 匹配不到时回退 gpu_id，再回退默认适配器。None = 未指定。
+    #[serde(default)]
+    pub gpu_name: Option<String>,
     /// CPU 推理线程数（intra-op）。0 = 自动（逻辑核数的一半，2~8）。
     /// GPU 模式下该值只影响少量 CPU 回退算子。
     #[serde(default)]
@@ -272,7 +279,7 @@ impl Default for OnnxConfig {
     fn default() -> Self {
         Self {
             model_dir: None, det_tier: o_tier(), rec_tier: o_tier(), rec_batch: o_batch(),
-            use_dml: false, device: o_device(), gpu_id: 0, intra_threads: 0,
+            use_dml: false, device: o_device(), gpu_id: 0, gpu_name: None, intra_threads: 0,
             det_short_side: o_det_short(), det_max_pixels: o_det_max_px(),
             det_thresh: None, det_box_thresh: None, retry_low_confidence: true,
         }

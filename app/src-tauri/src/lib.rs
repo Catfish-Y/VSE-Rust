@@ -104,6 +104,8 @@ pub struct SettingsArg {
     // 识别
     pub onnx_device: Option<String>,        // auto | gpu | cpu
     pub onnx_gpu_id: Option<i32>,
+    /// v0.3.0：GPU 友好名称（前端按名称选择，后端映射 DXGI 序号）
+    pub onnx_gpu_name: Option<String>,
     pub onnx_intra_threads: Option<usize>,
     pub onnx_rec_batch: Option<usize>,
     pub onnx_det_short_side: Option<u32>,
@@ -163,6 +165,7 @@ async fn start_extract(
         let o = &mut cfg.recognition.onnx;
         if let Some(v) = s.onnx_device { o.device = v; }
         if let Some(v) = s.onnx_gpu_id { o.gpu_id = v; }
+        if let Some(v) = s.onnx_gpu_name { o.gpu_name = if v.trim().is_empty() { None } else { Some(v) }; }
         if let Some(v) = s.onnx_intra_threads { o.intra_threads = v; }
         if let Some(v) = s.onnx_rec_batch { o.rec_batch = v; }
         if let Some(v) = s.onnx_det_short_side { o.det_short_side = v; }
@@ -269,6 +272,17 @@ async fn video_frame(video: String, t: f64, width: Option<u32>) -> Result<String
     }).await.map_err(err_str)?
 }
 
+/// 枚举本机可用 GPU（v0.3.0）：返回友好名称 + DXGI 序号 + 显存。
+/// 前端据此渲染下拉选项，用户按**名称**选择，不再手填序号。
+/// 无可用 GPU（或非 Windows）时返回空数组，前端隐藏 GPU 选择项。
+#[tauri::command]
+async fn list_gpus() -> Result<Vec<hse_recognize::gpu::GpuInfo>, String> {
+    // DXGI 枚举是轻量 COM 调用，但放到阻塞池避免占用异步运行时
+    tauri::async_runtime::spawn_blocking(hse_recognize::gpu::list_gpus)
+        .await
+        .map_err(err_str)
+}
+
 /// 内置默认设置（前端“恢复默认”与设置说明的数据源，与 Rust 端同源）。
 #[tauri::command]
 fn default_settings() -> serde_json::Value {
@@ -276,6 +290,7 @@ fn default_settings() -> serde_json::Value {
     serde_json::json!({
         "onnxDevice": cfg.recognition.onnx.device,
         "onnxGpuId": cfg.recognition.onnx.gpu_id,
+        "onnxGpuName": cfg.recognition.onnx.gpu_name,
         "onnxIntraThreads": cfg.recognition.onnx.intra_threads,
         "onnxRecBatch": cfg.recognition.onnx.rec_batch,
         "onnxDetShortSide": cfg.recognition.onnx.det_short_side,
@@ -332,7 +347,7 @@ pub fn run() {
         .manage(TaskState::default())
         .invoke_handler(tauri::generate_handler![
             probe_video, start_extract, task_status, read_output, open_output_dir,
-            video_frame, default_settings
+            video_frame, default_settings, list_gpus
         ])
         .run(tauri::generate_context!())
         .expect("Tauri 启动失败");

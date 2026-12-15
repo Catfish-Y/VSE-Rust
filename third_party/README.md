@@ -5,15 +5,26 @@ CI 构建时会自动下载同等资产，本地开发/运行需手动放置。
 
 ```
 third_party/
-├── ffmpeg/                  # ffmpeg.exe + ffprobe.exe（必需）
+├── ffmpeg/                  # ffmpeg.exe + ffprobe.exe（必需，本仓库自建精简 LGPL 构建）
 ├── onnxruntime/             # onnxruntime.dll 1.22.0（快速档必需）
-├── models/                  # PP-OCRv6 ONNX 模型（快速档必需）
-│   ├── PP-OCRv6_small_det_onnx/   # inference.onnx + inference.yml
-│   └── PP-OCRv6_small_rec_onnx/   # inference.onnx + inference.yml
+├── models/                  # PP-OCRv6 ONNX 模型（快速档必需，三档 6 套）
+│   ├── PP-OCRv6_tiny_det_onnx/    # inference.onnx + inference.yml
+│   ├── PP-OCRv6_tiny_rec_onnx/
+│   ├── PP-OCRv6_small_det_onnx/
+│   ├── PP-OCRv6_small_rec_onnx/
+│   ├── PP-OCRv6_medium_det_onnx/
+│   └── PP-OCRv6_medium_rec_onnx/
 └── llama-server/            # llama-server.exe + GGUF（质量档可选）
 ```
 
 详细下载清单见 `docs/外部资产准备清单.md`。各子目录内也有独立说明。
+
+一键准备（逐文件字节数 + SHA256 校验）：
+
+```powershell
+pwsh scripts/fetch-ffmpeg.ps1 -Dest third_party/ffmpeg
+pwsh scripts/fetch-models.ps1 -Dest third_party/models
+```
 
 ## 本地运行时的资产解析顺序
 

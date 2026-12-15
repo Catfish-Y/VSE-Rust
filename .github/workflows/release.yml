@@ -6,21 +6,144 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "发布标签（如 v0.1.0）"
+        description: "发布标签（如 v0.3.0）"
         required: true
 
 permissions:
   contents: write
+  actions: read   # 跨 workflow 下载 CI 产物必需
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  # 发布前硬门禁：单元测试 + ONNX 引擎端到端冒烟（真实 DLL + 真实模型）。
-  # 任一失败则 build 不启动，Release 不会产出。
+  # ── 路径 A（主路径）：复用同一 commit 的 CI 产物，零重复构建 ──────────────
+  # CI（ci.yml）的 check job 已包含：全 workspace 单测 + 三档 ONNX 真实推理门禁；
+  # package job 已在同一 commit 上打出完整便携包与 NSIS 安装器（同源同字节）。
+  # 打 tag 时若该 commit 的 CI 已成功，直接取产物发布，省掉一整轮编译与测试。
+  reuse:
+    name: Reuse CI artifacts
+    runs-on: ubuntu-latest
+    outputs:
+      hit: ${{ steps.probe.outputs.hit }}
+      run_id: ${{ steps.probe.outputs.run_id }}
+    steps:
+      # 用 gh CLI 而非 REST 手拼：tag 触发时 GITHUB_SHA 即 tag 指向的 commit。
+      - name: Probe CI run for this commit
+        id: probe
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          echo "查找 commit $SHA 的成功 CI 运行…"
+          # 只认 workflow 文件名 ci.yml + event=push + 同 SHA + conclusion=success
+          run_id=$(gh run list \
+            --repo "$REPO" --workflow ci.yml --event push \
+            --commit "$SHA" --status success --limit 1 \
+            --json databaseId --jq '.[0].databaseId // empty')
+          if [ -z "$run_id" ]; then
+            echo "未找到已成功的 CI 运行 → 回退完整构建路径"
+            echo "hit=false" >> "$GITHUB_OUTPUT"
+            echo "run_id=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # 产物必须齐全且未过期（retention 14 天），否则同样回退
+          names=$(gh api "repos/$REPO/actions/runs/$run_id/artifacts" \
+            --jq '.artifacts[] | select(.expired == false) | .name')
+          echo "CI run $run_id 产物：$names"
+          if echo "$names" | grep -qx "hse-windows-x64" && \
+             echo "$names" | grep -qx "hse-desktop-windows-x64"; then
+            echo "hit=true" >> "$GITHUB_OUTPUT"
+            echo "run_id=$run_id" >> "$GITHUB_OUTPUT"
+            echo "命中：将复用 CI run $run_id 的产物发布"
+          else
+            echo "产物不全 → 回退完整构建路径"
+            echo "hit=false" >> "$GITHUB_OUTPUT"
+            echo "run_id=" >> "$GITHUB_OUTPUT"
+          fi
+
+  publish-reused:
+    name: Publish (reused CI artifacts)
+    runs-on: windows-latest   # 完整性自检用 pwsh + Import-PowerShellDataFile
+    needs: reuse
+    if: needs.reuse.outputs.hit == 'true'
+    steps:
+      - uses: actions/checkout@v4
+
+      # CI 的 upload-artifact 上传的是"文件本身"，artifact 根目录即该文件，
+      # 因此下载后直接得到 dist/hse-windows-x64.zip（不会多一层目录）。
+      - name: Download CI artifacts (portable zip + installer)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ needs.reuse.outputs.run_id }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force dist | Out-Null
+          foreach ($n in @("hse-windows-x64", "hse-desktop-windows-x64")) {
+            gh run download $env:RUN_ID --repo $env:REPO --name $n --dir dist
+            if ($LASTEXITCODE -ne 0) { throw "下载 CI 产物失败: $n" }
+          }
+          Get-ChildItem dist | ForEach-Object { Write-Host "$($_.Name)  $($_.Length) bytes" }
+
+      # 复用路径同样要过完整性自检：CI 产物可能被截断/换版，不能盲信。
+      - name: Verify reused artifacts
+        shell: pwsh
+        run: |
+          $zipPath = "dist/hse-windows-x64.zip"
+          if (-not (Test-Path $zipPath)) { throw "缺少便携包: $zipPath" }
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zip = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path $zipPath))
+          $names = $zip.Entries | ForEach-Object { $_.FullName -replace '\\', '/' }
+          $zip.Dispose()
+          $required = @(
+            "hse.exe", "hse-server.exe", "hse-desktop.exe",
+            "ffmpeg.exe", "ffprobe.exe", "onnxruntime.dll", "DirectML.dll",
+            "LICENSE", "THIRD_PARTY_NOTICES.md", "ONNXRUNTIME_LICENSE", "DIRECTML_LICENSE",
+            "BUILD-INFO.txt",
+            "licenses/FFmpeg-COPYING.LGPLv2.1", "licenses/FFmpeg-LICENSE.md",
+            "licenses/dav1d-COPYING", "licenses/zlib-LICENSE", "licenses/bzip2-LICENSE"
+          )
+          $manifest = Import-PowerShellDataFile -Path "scripts/models.psd1"
+          foreach ($e in $manifest.Files) { $required += "models/$($e.Repo)/$($e.File)" }
+          foreach ($r in $required) {
+            if ($names -notcontains $r) { throw "复用的发布包缺少必需文件: $r" }
+          }
+          if (-not (Test-Path "dist/hse-desktop-windows-x64-setup.exe")) { throw "缺少安装器" }
+          Write-Host "复用产物完整性校验通过（$($required.Count) 项资产齐全）"
+
+      - name: Resolve tag
+        id: tag
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "value=${{ github.event.inputs.tag }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "value=${GITHUB_REF#refs/tags/}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Publish Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.tag.outputs.value }}
+          files: |
+            dist/hse-windows-x64.zip
+            dist/hse-desktop-windows-x64-setup.exe
+          generate_release_notes: true
+          body: |
+            本版本产物直接复用同一 commit 已通过 CI（全量单测 + 三档 ONNX 真实推理门禁）的构建结果，
+            与 CI 校验过的字节完全一致，未做二次构建。
+
+  # ── 路径 B（回退）：该 commit 无可用 CI 产物时，走原有完整门禁 + 构建 ──────
+  # 触发场景：直接对未推送过 main 的 commit 打 tag、CI 产物已过期、手动 dispatch。
   smoke:
     name: Pre-release Tests (windows-x64)
     runs-on: windows-latest
+    needs: reuse
+    if: needs.reuse.outputs.hit != 'true'
     steps:
       - uses: actions/checkout@v4
 
@@ -115,7 +238,8 @@ jobs:
   build:
     name: Build & Package (windows-x64)
     runs-on: windows-latest
-    needs: smoke
+    needs: [reuse, smoke]
+    if: needs.reuse.outputs.hit != 'true'
     steps:
       - uses: actions/checkout@v4
 
@@ -137,24 +261,22 @@ jobs:
           npm install
           npm run build
 
-      # 测试已由 smoke job 前置完成（含 ONNX 真实推理门禁）
-      - name: Build CLI + server
-        run: cargo build --release -p hse-cli -p hse-api
+      # 测试已由 smoke job 前置完成（含 ONNX 真实推理门禁）。
+      # 与 ci.yml 的 package job 完全同构：一次编译出 CLI + server + desktop。
+      # target / feature / profile 必须与后面的 tauri build 一致，否则 Tauri 会
+      # 重编整个依赖树（tauri build 强制追加 tauri/custom-protocol feature）。
+      # 多 -p 下 `--features tauri/custom-protocol` 合法：根 resolver="2" 走
+      # cargo 的 members_with_features_new，只要任一选中包（hse-desktop）声明了
+      # tauri 依赖即可命中。详见 ci.yml 同处注释。
+      - name: Build release binaries (CLI + server + desktop)
+        run: >-
+          cargo build --release --target x86_64-pc-windows-msvc --bins
+          --features tauri/custom-protocol
+          -p hse-cli -p hse-api -p hse-desktop
 
-      - name: Download ffmpeg (LGPL 静态, x64)
+      - name: Download ffmpeg (自建精简 LGPL 构建, x64)
         shell: pwsh
-        run: |
-          $ProgressPreference = 'SilentlyContinue'
-          $url = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-lgpl.zip"
-          Invoke-WebRequest -Uri $url -OutFile ffmpeg.zip
-          Expand-Archive ffmpeg.zip -DestinationPath ffmpeg-tmp
-          $ff = Get-ChildItem -Recurse ffmpeg-tmp -Filter ffmpeg.exe | Select-Object -First 1
-          $fp = Get-ChildItem -Recurse ffmpeg-tmp -Filter ffprobe.exe | Select-Object -First 1
-          New-Item -ItemType Directory -Force dist/hse, dist/ffmpeg | Out-Null
-          Copy-Item $ff.FullName dist/hse/
-          Copy-Item $fp.FullName dist/hse/
-          Copy-Item $ff.FullName dist/ffmpeg/
-          Copy-Item $fp.FullName dist/ffmpeg/
+        run: ./scripts/fetch-ffmpeg.ps1 -Dest dist/hse -AlsoTo dist/ffmpeg
 
       - name: Download ONNX Runtime (MIT, win-x64)
         shell: pwsh
@@ -170,10 +292,11 @@ jobs:
           Copy-Item $dll.FullName dist/hse/
           Copy-Item $dll.FullName dist/ort/
           $lic = Get-ChildItem -Recurse ort-tmp -Filter LICENSE | Select-Object -First 1
-          if ($lic) {
-            Copy-Item $lic.FullName dist/hse/ONNXRUNTIME_LICENSE
-            Copy-Item $lic.FullName dist/ort/ONNXRUNTIME_LICENSE
-          }
+          # 与 ci.yml 一致：缺许可即失败。回退路径同样是对外发布，
+          # 合规门禁不能比主路径松（否则 Verify 阶段才报错，白编一遍）。
+          if (-not $lic) { throw "ORT 包内未找到 LICENSE（发布合规要求）" }
+          Copy-Item $lic.FullName dist/hse/ONNXRUNTIME_LICENSE
+          Copy-Item $lic.FullName dist/ort/ONNXRUNTIME_LICENSE
 
       # DirectML 运行库（GPU 加速，MIT）。ORT 1.22 配套 DirectML 1.15.x；
       # 随包分发保证离线可用（Win10 1903+ 系统自带的版本可能过旧）。
@@ -222,18 +345,24 @@ jobs:
             }
           }
 
-      - name: Build desktop (NSIS, 内嵌 ffmpeg + ORT + 模型)
+      # 复用上面已编译好的 hse-desktop.exe（cargo 判定最新即跳过编译），只做 NSIS 打包。
+      # `--` 后的参数透传给 cargo；tauri 自身追加 --bins，-p 限定只编桌面包。
+      - name: Build desktop installer (NSIS, 内嵌 ffmpeg + ORT + DirectML + 模型)
         working-directory: app
-        run: npx tauri build --target x86_64-pc-windows-msvc --config src-tauri/tauri.release.conf.json
+        run: >-
+          npx tauri build --target x86_64-pc-windows-msvc
+          --config src-tauri/tauri.release.conf.json -- -p hse-desktop
 
-      - name: Package portable zip (CLI + server + GUI + ffmpeg)
+      - name: Package portable zip (CLI + server + GUI + 全部运行时资产)
         shell: pwsh
         run: |
-          Copy-Item target/release/hse.exe dist/hse/
-          Copy-Item target/release/hse-server.exe dist/hse/
-          $gui = "target/x86_64-pc-windows-msvc/release/hse-desktop.exe"
-          if (-not (Test-Path $gui)) { $gui = "app/src-tauri/target/x86_64-pc-windows-msvc/release/hse-desktop.exe" }
-          Copy-Item $gui dist/hse/
+          $rel = "target/x86_64-pc-windows-msvc/release"
+          if (-not (Test-Path "$rel/hse-desktop.exe")) { $rel = "app/src-tauri/$rel" }
+          foreach ($exe in @("hse.exe", "hse-server.exe", "hse-desktop.exe")) {
+            $src = "$rel/$exe"
+            if (-not (Test-Path $src)) { throw "缺少构建产物: $src" }
+            Copy-Item $src dist/hse/
+          }
           if (Test-Path LICENSE) { Copy-Item LICENSE dist/hse/ }
           if (Test-Path THIRD_PARTY_NOTICES.md) { Copy-Item THIRD_PARTY_NOTICES.md dist/hse/ }
           Compress-Archive -Path dist/hse/* -DestinationPath dist/hse-windows-x64.zip
@@ -258,7 +387,10 @@ jobs:
           $required = @(
             "hse.exe", "hse-server.exe", "hse-desktop.exe",
             "ffmpeg.exe", "ffprobe.exe", "onnxruntime.dll", "DirectML.dll",
-            "LICENSE", "THIRD_PARTY_NOTICES.md", "ONNXRUNTIME_LICENSE", "DIRECTML_LICENSE"
+            "LICENSE", "THIRD_PARTY_NOTICES.md", "ONNXRUNTIME_LICENSE", "DIRECTML_LICENSE",
+            "BUILD-INFO.txt",
+            "licenses/FFmpeg-COPYING.LGPLv2.1", "licenses/FFmpeg-LICENSE.md",
+            "licenses/dav1d-COPYING", "licenses/zlib-LICENSE", "licenses/bzip2-LICENSE"
           )
           # 三档模型 × (onnx + yml) = 12 项，与 scripts/models.psd1 同源生成，
           # 避免手工清单与实际打包内容脱节。
@@ -275,8 +407,15 @@ jobs:
             $len = (Get-Item $p).Length
             if ($len -ne $e.Size) { throw "模型体积异常: $p 期望 $($e.Size) 实得 $len" }
           }
+          # FFmpeg 资产同样逐项复核（fetch 脚本已校验 SHA256，这里防打包环节掉包）
+          $ffm = Import-PowerShellDataFile -Path "scripts/ffmpeg-asset.psd1"
+          foreach ($e in $ffm.Files) {
+            $p = Join-Path "dist/hse" $e.Name
+            $len = (Get-Item $p).Length
+            if ($len -ne $e.Size) { throw "FFmpeg 资产体积异常: $p 期望 $($e.Size) 实得 $len" }
+          }
           if (-not (Test-Path "dist/hse-desktop-windows-x64-setup.exe")) { throw "缺少安装器" }
-          Write-Host "发布包完整性校验通过（$($required.Count) 项资产齐全，三档模型体积一致）"
+          Write-Host "发布包完整性校验通过（$($required.Count) 项资产齐全，模型/FFmpeg 体积一致）"
 
       - name: Resolve tag
         id: tag

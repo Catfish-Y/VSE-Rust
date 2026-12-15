@@ -3,6 +3,13 @@
     "resources": {
       "../../dist/ffmpeg/ffmpeg.exe": "ffmpeg.exe",
       "../../dist/ffmpeg/ffprobe.exe": "ffprobe.exe",
+      "../../dist/ffmpeg/BUILD-INFO.txt": "BUILD-INFO.txt",
+      "../../dist/ffmpeg/licenses/FFmpeg-COPYING.LGPLv2.1": "licenses/FFmpeg-COPYING.LGPLv2.1",
+      "../../dist/ffmpeg/licenses/FFmpeg-LICENSE.md": "licenses/FFmpeg-LICENSE.md",
+      "../../dist/ffmpeg/licenses/dav1d-COPYING": "licenses/dav1d-COPYING",
+      "../../dist/ffmpeg/licenses/zlib-LICENSE": "licenses/zlib-LICENSE",
+      "../../dist/ffmpeg/licenses/bzip2-LICENSE": "licenses/bzip2-LICENSE",
+      "../../THIRD_PARTY_NOTICES.md": "THIRD_PARTY_NOTICES.md",
       "../../dist/ort/onnxruntime.dll": "onnxruntime.dll",
       "../../dist/ort/ONNXRUNTIME_LICENSE": "ONNXRUNTIME_LICENSE",
       "../../dist/dml/DirectML.dll": "DirectML.dll",

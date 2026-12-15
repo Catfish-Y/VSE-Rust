@@ -28,6 +28,8 @@ hse-core.workspace = true
 hse-cli.workspace = true
 hse-video.workspace = true
 hse-detect.workspace = true
+# v0.3.0：GPU 友好名称枚举（list_gpus 命令）
+hse-recognize.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true

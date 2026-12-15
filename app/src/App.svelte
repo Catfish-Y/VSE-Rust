@@ -107,9 +107,11 @@
     }
   }
 
+  // 显示显卡名称而非序号（序号对用户无意义，且换驱动会变）
   let deviceLabel = $derived(
     settings.onnxDevice === "cpu" ? "CPU"
-      : settings.onnxDevice === "gpu" ? `GPU #${settings.onnxGpuId ?? 0}`
+      : settings.onnxDevice === "gpu"
+        ? (settings.onnxGpuName ? `GPU · ${settings.onnxGpuName}` : "GPU（自动选卡）")
       : "自动 GPU"
   );
 

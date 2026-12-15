@@ -127,8 +127,11 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "ONNX 冒烟失败: $tier 档" }
           }
 
-  build-cli:
-    name: Build CLI (windows-x64)
+  # 便携包与安装器在同一个 job 里产出（原先拆成 build-cli / build-desktop）：
+  #   · 只编译一次 workspace —— Rust 编译是 CI 的主要耗时，拆两个 job 会各编一遍；
+  #   · 安装器内嵌资产与便携包同源同字节，Release 复用 CI 产物时这是硬要求。
+  package:
+    name: Build & Package (windows-x64)
     runs-on: windows-latest
     needs: check
     steps:
@@ -152,22 +155,43 @@ jobs:
           npm install
           npm run build
 
-      - name: Build release binaries
-        run: cargo build --release -p hse-cli -p hse-api
+      # 桌面端也在这里编译：便携包必须含 hse-desktop.exe，且与安装器内嵌的是同一份字节。
+      #
+      # 让后面的 tauri build 真正复用这次编译，三个条件缺一不可（已从 tauri-cli
+      # crates/tauri-cli/src/interface/rust{,/desktop}.rs 核实）：
+      #   1. --target 一致：tauri 会把自己的 --target 透传给 cargo；
+      #   2. feature 一致：tauri build 强制追加 `tauri/custom-protocol`
+      #      （生产模式用它内嵌前端资源，不开就会去连 devUrl）。feature 集不同
+      #      会让 cargo 重编 tauri 及其全部依赖，等于白编一遍；
+      #   3. profile 一致（都是 --release）。
+      # hse-desktop 的 tauri context 依赖上一步生成的 app/dist 与图标。
+      # --bins：只编三个可执行文件，跳过 hse-desktop 的 staticlib/cdylib
+      # （移动端才需要，桌面端白编三份大库）；与 tauri 自己传的 --bins 一致。
+      #
+      # `--features tauri/custom-protocol` 配多个 -p 是合法的（已核实 cargo 源码
+      # src/workspace/workspace.rs）：根 Cargo.toml 是 resolver="2"，走
+      # allows_new_cli_feature_behavior → members_with_features_new，
+      # collect_matching_features 对 `pkg/feat` 只要求「任一选中包」声明了该依赖
+      # （hse-desktop 依赖 tauri），命中即记入 found_features；只有所有选中包都
+      # 不匹配时才报 "none of the selected packages contains these features"。
+      # 注意：若把根 resolver 降回 "1"，会退回 old 行为（--features 只认当前目录
+      # 的包），这条命令就会失败。
+      - name: Build release binaries (CLI + server + desktop, 全 workspace 只编这一次)
+        run: >-
+          cargo build --release --target x86_64-pc-windows-msvc --bins
+          --features tauri/custom-protocol
+          -p hse-cli -p hse-api -p hse-desktop
 
-      - name: Download ffmpeg (LGPL 静态构建, x64; 无需 DLL)
+      # v0.3.0 起改用本仓库自建的精简 LGPL FFmpeg（约 20~30MB，原 BtbN 全量包 265MB）。
+      # 清单与校验值集中在 scripts/ffmpeg-asset.psd1；构建见 ffmpeg.yml。
+      # -AlsoTo dist/ffmpeg 是 Tauri resources 的取件目录（见 tauri.release.conf.json）：
+      # 同一份字节同时进便携包与安装器，不做二次下载。
+      - name: Download ffmpeg (自建精简 LGPL 构建, x64; 无需 DLL)
         shell: pwsh
-        run: |
-          $ProgressPreference = 'SilentlyContinue'
-          $url = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-lgpl.zip"
-          Invoke-WebRequest -Uri $url -OutFile ffmpeg.zip
-          Expand-Archive ffmpeg.zip -DestinationPath ffmpeg-tmp
-          $ff = Get-ChildItem -Recurse ffmpeg-tmp -Filter ffmpeg.exe | Select-Object -First 1
-          $fp = Get-ChildItem -Recurse ffmpeg-tmp -Filter ffprobe.exe | Select-Object -First 1
-          New-Item -ItemType Directory -Force dist/hse | Out-Null
-          Copy-Item $ff.FullName dist/hse/
-          Copy-Item $fp.FullName dist/hse/
+        run: ./scripts/fetch-ffmpeg.ps1 -Dest dist/hse -AlsoTo dist/ffmpeg
 
+      # dist/ort、dist/dml、dist/models 是 Tauri resources 的取件目录
+      # （见 app/src-tauri/tauri.release.conf.json），与便携包共用同一份字节。
       - name: Download ONNX Runtime (MIT, win-x64; load-dynamic 运行时 DLL)
         shell: pwsh
         run: |
@@ -178,9 +202,14 @@ jobs:
           Invoke-WebRequest -Uri $url -OutFile ort.zip
           Expand-Archive ort.zip -DestinationPath ort-tmp
           $dll = Get-ChildItem -Recurse ort-tmp -Filter onnxruntime.dll | Select-Object -First 1
+          if (-not $dll) { throw "未找到 onnxruntime.dll" }
+          New-Item -ItemType Directory -Force dist/ort | Out-Null
           Copy-Item $dll.FullName dist/hse/
+          Copy-Item $dll.FullName dist/ort/
           $lic = Get-ChildItem -Recurse ort-tmp -Filter LICENSE | Select-Object -First 1
-          if ($lic) { Copy-Item $lic.FullName dist/hse/ONNXRUNTIME_LICENSE }
+          if (-not $lic) { throw "ORT 包内未找到 LICENSE（发布合规要求）" }
+          Copy-Item $lic.FullName dist/hse/ONNXRUNTIME_LICENSE
+          Copy-Item $lic.FullName dist/ort/ONNXRUNTIME_LICENSE
 
       - name: Download DirectML runtime (MIT, GPU 加速)
         shell: pwsh
@@ -192,65 +221,117 @@ jobs:
           $dml = Get-ChildItem -Recurse dml-tmp -Filter DirectML.dll |
             Where-Object { $_.FullName -match 'x64-win' } | Select-Object -First 1
           if (-not $dml) { throw "未找到 x64 DirectML.dll" }
+          New-Item -ItemType Directory -Force dist/dml | Out-Null
           Copy-Item $dml.FullName dist/hse/
+          Copy-Item $dml.FullName dist/dml/
           $dmlLic = Get-ChildItem -Recurse dml-tmp -Include LICENSE*, *LICENSE* | Select-Object -First 1
-          if ($dmlLic) { Copy-Item $dmlLic.FullName dist/hse/DIRECTML_LICENSE }
+          if (-not $dmlLic) { throw "DirectML 包内未找到 LICENSE（发布合规要求）" }
+          Copy-Item $dmlLic.FullName dist/hse/DIRECTML_LICENSE
+          Copy-Item $dmlLic.FullName dist/dml/DIRECTML_LICENSE
 
       - name: Download PP-OCRv6 models (tiny + small + medium, Apache-2.0)
         shell: pwsh
-        run: ./scripts/fetch-models.ps1 -Dest dist/hse/models
+        run: |
+          ./scripts/fetch-models.ps1 -Dest dist/hse/models
+          # 复制目录"内容"而非目录本身：目标已存在时 Copy-Item -Recurse
+          # 会嵌套成 dist/models/$m/$m，导致 Tauri resources 找不到文件。
+          foreach ($t in @("tiny", "small", "medium")) {
+            foreach ($k in @("det", "rec")) {
+              $m = "PP-OCRv6_${t}_${k}_onnx"
+              New-Item -ItemType Directory -Force "dist/models/$m" | Out-Null
+              Copy-Item "dist/hse/models/$m/*" "dist/models/$m/" -Force
+            }
+          }
 
-      - name: Package CLI
+      # 安装器与便携包共用上面这一次 cargo 编译结果：
+      # target / feature / profile 三者已在上一步对齐，cargo 判定产物最新即跳过编译，
+      # 这里只做 NSIS 打包（内嵌 dist/ffmpeg、dist/ort、dist/dml、dist/models）。
+      #
+      # `--` 之后的参数原样透传给 cargo（tauri-cli build.rs: options.args）。
+      # tauri 自身会追加 --bins，这里再加 -p 限定包，避免连带编 hse/hse-server。
+      # 上一步已编好同一个 bin（同 target/feature/profile），cargo 直接判定最新。
+      - name: Build desktop installer (NSIS, 复用已编译的 hse-desktop)
+        working-directory: app
+        run: >-
+          npx tauri build --target x86_64-pc-windows-msvc
+          --config src-tauri/tauri.release.conf.json -- -p hse-desktop
+
+      # 便携包里的 hse-desktop.exe 直接取 Tauri 打包用的那一份，
+      # 保证「安装器内嵌」与「便携包」字节完全一致（Release 复用产物时的硬要求）。
+      - name: Package portable zip (CLI + server + GUI + 全部运行时资产)
         shell: pwsh
         run: |
-          Copy-Item target/release/hse.exe dist/hse/
-          Copy-Item target/release/hse-server.exe dist/hse/
+          $rel = "target/x86_64-pc-windows-msvc/release"
+          # 不同 Tauri 版本的 target 目录落点略有差异，两处都兜一下
+          if (-not (Test-Path "$rel/hse-desktop.exe")) { $rel = "app/src-tauri/$rel" }
+          foreach ($exe in @("hse.exe", "hse-server.exe", "hse-desktop.exe")) {
+            $src = "$rel/$exe"
+            if (-not (Test-Path $src)) { throw "缺少构建产物: $src" }
+            Copy-Item $src dist/hse/
+          }
           if (Test-Path LICENSE) { Copy-Item LICENSE dist/hse/ }
           if (Test-Path THIRD_PARTY_NOTICES.md) { Copy-Item THIRD_PARTY_NOTICES.md dist/hse/ }
           Compress-Archive -Path dist/hse/* -DestinationPath dist/hse-windows-x64.zip
 
-      - uses: actions/upload-artifact@v4
-        with:
-          name: hse-windows-x64
-          path: dist/hse-windows-x64.zip
-
-  build-desktop:
-    name: Build Desktop (windows-x64)
-    runs-on: windows-latest
-    needs: check
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: x86_64-pc-windows-msvc
-
-      - uses: Swatinem/rust-cache@v2
-
-      - name: Setup Node
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
-
-      - name: Install frontend deps
-        working-directory: app
-        run: npm install
-
-      - name: Build Tauri app
-        working-directory: app
-        run: npx tauri build --target x86_64-pc-windows-msvc
-
-      - name: Locate installer
+      - name: Collect installer
         shell: pwsh
         run: |
           $root = "target/x86_64-pc-windows-msvc/release/bundle/nsis"
-          if (-not (Test-Path $root)) { $root = "app/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis" }
+          if (-not (Test-Path $root)) { $root = "app/src-tauri/$root" }
           $nsis = Get-ChildItem -Recurse $root -Filter *.exe | Select-Object -First 1
-          New-Item -ItemType Directory -Force dist | Out-Null
+          if (-not $nsis) { throw "未找到 NSIS 安装器产物" }
           Copy-Item $nsis.FullName dist/hse-desktop-windows-x64-setup.exe
+          Write-Host ("安装器 {0:N2} MB" -f ($nsis.Length / 1MB))
 
-      - uses: actions/upload-artifact@v4
+      # 便携包完整性自检：与 release.yml 同源清单，缺任一即失败。
+      # 放在 CI 而非只在 Release：Release 现在复用 CI 产物，门禁必须前移。
+      - name: Verify portable zip
+        shell: pwsh
+        run: |
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zip = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path "dist/hse-windows-x64.zip"))
+          $names = $zip.Entries | ForEach-Object { $_.FullName -replace '\\', '/' }
+          $zip.Dispose()
+          $required = @(
+            "hse.exe", "hse-server.exe", "hse-desktop.exe",
+            "ffmpeg.exe", "ffprobe.exe", "onnxruntime.dll", "DirectML.dll",
+            "LICENSE", "THIRD_PARTY_NOTICES.md", "ONNXRUNTIME_LICENSE", "DIRECTML_LICENSE",
+            "BUILD-INFO.txt",
+            "licenses/FFmpeg-COPYING.LGPLv2.1", "licenses/FFmpeg-LICENSE.md",
+            "licenses/dav1d-COPYING", "licenses/zlib-LICENSE", "licenses/bzip2-LICENSE"
+          )
+          # 模型与 FFmpeg 逐项复核字节数：清单齐全不代表文件没被截断/换成空壳
+          $models = Import-PowerShellDataFile -Path "scripts/models.psd1"
+          foreach ($e in $models.Files) {
+            $required += "models/$($e.Repo)/$($e.File)"
+            $p = "dist/hse/models/$($e.Repo)/$($e.File)"
+            if ((Get-Item $p).Length -ne $e.Size) { throw "模型体积异常: $p 期望 $($e.Size)" }
+          }
+          $ffm = Import-PowerShellDataFile -Path "scripts/ffmpeg-asset.psd1"
+          foreach ($e in $ffm.Files) {
+            $p = Join-Path "dist/hse" $e.Name
+            if ((Get-Item $p).Length -ne $e.Size) { throw "FFmpeg 资产体积异常: $p 期望 $($e.Size)" }
+          }
+          foreach ($r in $required) {
+            if ($names -notcontains $r) { throw "便携包缺少必需文件: $r" }
+          }
+          if (-not (Test-Path "dist/hse-desktop-windows-x64-setup.exe")) { throw "缺少安装器" }
+          Write-Host "便携包完整性校验通过（$($required.Count) 项资产齐全，模型/FFmpeg 体积一致）"
+
+      # retention 14 天：Release 复用同一 commit 的产物（见 release.yml reuse job）。
+      # v0.3.0 起产物即"发布候选"，必须与发布包同源，避免二次构建产生字节差异。
+      - name: Upload portable zip (Release 复用)
+        uses: actions/upload-artifact@v4
+        with:
+          name: hse-windows-x64
+          path: dist/hse-windows-x64.zip
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Upload installer (Release 复用)
+        uses: actions/upload-artifact@v4
         with:
           name: hse-desktop-windows-x64
           path: dist/hse-desktop-windows-x64-setup.exe
+          retention-days: 14
+          if-no-files-found: error

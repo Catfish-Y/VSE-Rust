@@ -7,6 +7,9 @@
   let activeGroup = $state("hardware");
   let backendDefaults = $state(null);
   let savedTip = $state(false);
+  // 显卡列表：null=未加载，[]=枚举失败或无可用显卡
+  let gpus = $state(null);
+  let gpuErr = $state("");
 
   $effect(() => {
     if (open && !backendDefaults) {
@@ -14,6 +17,28 @@
         .then((d) => { backendDefaults = d; })
         .catch(() => { backendDefaults = {}; });
     }
+  });
+
+  // 打开设置时向后端枚举本机显卡（DXGI 顺序，与 DirectML device_id 同源）
+  $effect(() => {
+    if (open && gpus === null) {
+      invoke("list_gpus")
+        .then((list) => { gpus = Array.isArray(list) ? list : []; })
+        .catch((e) => { gpus = []; gpuErr = String(e); });
+    }
+  });
+
+  function gpuLabel(g) {
+    // 只展示人类可读的名称 + 显存，不暴露 UID/LUID/设备编码
+    const vram = g.vram_mb > 0 ? `（${Math.round(g.vram_mb / 1024 * 10) / 10} GB 显存）` : "";
+    return `${g.name}${vram}${g.software ? "（软件适配器，很慢）" : ""}`;
+  }
+
+  // 已保存的显卡名在当前机器上不存在（换了机器/驱动改名）时给出提示
+  let gpuMissing = $derived.by(() => {
+    const cur = settings.onnxGpuName;
+    if (!cur || !gpus || gpus.length === 0) return false;
+    return !gpus.some((g) => g.name.toLowerCase() === String(cur).toLowerCase());
   });
 
   function defValue(d) {
@@ -99,7 +124,32 @@
                 {/if}
               </div>
 
-              {#if d.type === "select"}
+              {#if d.type === "gpu"}
+                {#if gpus === null}
+                  <p class="muted gpu-hint">正在检测本机显卡…</p>
+                {:else if gpus.length === 0}
+                  <select id={`set-${d.key}`} disabled>
+                    <option>未检测到可用显卡</option>
+                  </select>
+                  <p class="help warn">
+                    未能枚举到显卡{gpuErr ? `（${gpuErr}）` : ""}。GPU 加速将不可用，
+                    请把「推理设备」设为 CPU，或安装/更新显卡驱动后重开本窗口。
+                  </p>
+                {:else}
+                  <select id={`set-${d.key}`} bind:value={settings[d.key]} onchange={persist}>
+                    <option value="">自动选择（推荐）</option>
+                    {#each gpus as g (g.name)}
+                      <option value={g.name}>{gpuLabel(g)}</option>
+                    {/each}
+                    {#if gpuMissing}
+                      <option value={settings[d.key]}>{settings[d.key]}（本机未找到，将自动回退）</option>
+                    {/if}
+                  </select>
+                  {#if gpuMissing}
+                    <p class="help warn">上次选择的显卡在本机不存在，运行时会自动回退到第一块可用显卡。</p>
+                  {/if}
+                {/if}
+              {:else if d.type === "select"}
                 <select id={`set-${d.key}`} bind:value={settings[d.key]} onchange={persist}>
                   {#each d.options as o}
                     <option value={o.value}>{o.label}</option>
@@ -177,4 +227,5 @@
   .bool-row { display: flex; align-items: center; gap: 8px; margin-top: 6px; color: var(--text); font-size: 13px; }
   .bool-row input { width: auto; }
   .help { font-size: 12px; margin-top: 6px; line-height: 1.55; }
+  .gpu-hint { font-size: 12px; margin-top: 8px; }
 </style>

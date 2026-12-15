@@ -4,7 +4,10 @@
 
 | 组件 | 用途 | 许可 | 分发方式 |
 |---|---|---|---|
-| FFmpeg / ffprobe（BtbN win64-lgpl 构建） | 视频解码/探测/软字幕导出 | LGPL-2.1+（该构建未启用 GPL 组件） | 随包携带独立可执行文件，经子进程调用，不构成链接 |
+| FFmpeg 9.1 / ffprobe（**本仓库自建精简 LGPL 构建**） | 视频解码/探测/软字幕导出 | LGPL-2.1-or-later（未启用 GPL / version3 / nonfree） | 随包携带独立可执行文件，经子进程调用，不构成链接 |
+| dav1d 1.5.4 | AV1 软解码（FFmpeg 的 libdav1d 解码器） | BSD-2-Clause | **静态链接进 ffmpeg.exe**，附 `licenses/dav1d-COPYING` |
+| zlib 1.3.1 | 压缩 moov（cmov）的 MP4 读取 | zlib License | **静态链接进 ffmpeg.exe**，附 `licenses/zlib-LICENSE` |
+| bzip2 1.0.8 | bzlib 压缩轨道头的 MKV 读取 | BSD-like（bzip2 许可） | **静态链接进 ffmpeg.exe**，附 `licenses/bzip2-LICENSE` |
 | llama.cpp / llama-server | 本地 VLM 推理（用户自备） | MIT | 不随包分发，用户自行下载 |
 | GLM-OCR 模型权重 | 识别模型（用户自备） | MIT | 不随包分发 |
 | VideoSubFinder（可选外挂） | 字幕帧检测加速（用户自备） | GPLv2 | 不随包分发；经子进程隔离调用 |
@@ -15,9 +18,36 @@
 | Tauri / WebView2 | 桌面壳 | MIT / Apache-2.0；WebView2 为微软组件 | NSIS 安装器内置 evergreen bootstrapper |
 | Rust crates（serde/axum/image 等） | 基础库 | MIT / Apache-2.0 双许可为主 | 静态链接 |
 
-FFmpeg 源码获取：https://github.com/FFmpeg/FFmpeg ；
-BtbN 构建脚本：https://github.com/BtbN/FFmpeg-Builds 。
-如需替换为自行构建的 FFmpeg，设置环境变量 HSE_FFMPEG / HSE_FFPROBE 指向对应可执行文件即可。
+## FFmpeg：为什么自建，以及如何取得对应源码
+
+v0.3.0 起不再使用第三方现成包，改为**本仓库按组件白名单交叉编译**：
+
+- 现成 LGPL 静态包（BtbN）两个 exe 合计约 **265MB**（各自静态链接同一套全量库）；
+  shared 版只省约 14%，且部分社区构建是 GPLv3，与本项目分发不兼容。
+- 社区精简包（约 23MB）白名单不匹配：有的缺 `rawvideo` muxer（抽帧直接失败），
+  有的缺 `subrip`/`movtext` 解码器（软字幕导出失败）。
+- 自建包只启用 HSE 实际调用的组件（容器 demuxer、视频/文字字幕解码器、
+  `fps`/`crop`/`scale`/`format` 滤镜、`rawvideo`/`srt` muxer），
+  关闭全部编码器（除 rawvideo/subrip）、网络协议、设备与特效滤镜。
+
+构建配方与源码锁定（**唯一事实来源**）：
+
+- `scripts/build-ffmpeg.sh` —— 完整 configure 行与组件白名单
+- `scripts/ffmpeg-versions.sh` —— 各组件版本、下载 URL、SHA256（FFmpeg 另做 GPG 验签）
+- `.github/workflows/ffmpeg.yml` —— 交叉编译 + Windows 功能冒烟 + 发布为独立 tag
+- 发布包内 `BUILD-INFO.txt` —— 随产物记录版本、源码 URL/SHA256 与完整 configure 行
+- 发布包内 `licenses/` —— FFmpeg LGPL 原文、dav1d/zlib/bzip2 许可原文
+
+上游源码：
+FFmpeg <https://ffmpeg.org/releases/>（镜像 <https://github.com/FFmpeg/FFmpeg>）；
+dav1d <https://code.videolan.org/videolan/dav1d>；
+zlib <https://zlib.net/>；bzip2 <https://sourceware.org/bzip2/>。
+
+LGPL 合规说明：FFmpeg 以**独立可执行文件**随包分发，HSE 经子进程调用，不与其链接；
+静态链接进 ffmpeg.exe 的 dav1d/zlib/bzip2 均为宽松许可，许可原文随包提供，
+对应源码可按上述 URL 与 SHA256 精确取得（`BUILD-INFO.txt` 内有完整记录）。
+
+如需替换为其他 FFmpeg，设置环境变量 HSE_FFMPEG / HSE_FFPROBE 指向对应可执行文件即可。
 
 ONNX Runtime：https://github.com/microsoft/onnxruntime （MIT，随包 DLL 附原始 LICENSE）。
 PP-OCRv6 模型：https://github.com/PaddlePaddle/PaddleOCR （Apache-2.0）。

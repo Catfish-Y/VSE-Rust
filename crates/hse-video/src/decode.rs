@@ -1,16 +1,29 @@
 //! ffmpeg rawvideo 管道解码：顺序帧流（M1 检测）与 seek 单帧（M0 探测帧）。
-//! 输出灰度帧（format=gray），缩放由 ffmpeg scale 完成，减少管道带宽。
+//!
+//! v0.3.0：顺序帧流改为 **rgb24 彩色**输出。M1 需要同时得到
+//! ① 用于背景差分/有无字幕判定的灰度视图（内存内转换，不落盘）
+//! ② 用于去重与 OCR 的**原帧彩色图**（保留笔画灰度、抗锯齿与字幕颜色）。
+//! 此前只输出 gray 且落盘的是二值掩码，OCR 输入严重失真。
+//! 缩放与 ROI 裁剪仍由 ffmpeg scale/crop 完成，减少管道带宽。
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Stdio};
 
 use hse_core::error::{HseError, Result};
-use image::GrayImage;
+use image::{GrayImage, RgbImage};
 
 use crate::{ffmpeg_bin, tool_missing};
 
-/// 一帧灰度图 + 时间戳。
+/// 一帧彩色原帧 + 时间戳（v0.3.0 新增，M1 Pass 2 供 OCR/去重）。
+#[derive(Debug, Clone)]
+pub struct RgbFrame {
+    pub t: f64,
+    pub frame_index: u64,
+    pub img: RgbImage,
+}
+
+/// 一帧灰度图 + 时间戳（M1 Pass 1 背景建模、M0 探测帧）。
 #[derive(Debug, Clone)]
 pub struct GrayFrame {
     pub t: f64,
@@ -18,13 +31,52 @@ pub struct GrayFrame {
     pub img: GrayImage,
 }
 
+/// BT.601 limited-range（ffmpeg 默认 yuv→gray 转换矩阵）定点系数。
+/// gray = (16843*R + 33030*G + 6423*B + 128) >> 16 + 16
+/// 与 ffmpeg `format=gray` 的输出在 ±1 灰度级内一致，
+/// 保证 M1 背景差分阈值语义不因色彩改造而漂移。
+#[inline]
+pub fn rgb_to_gray_value(r: u8, g: u8, b: u8) -> u8 {
+    let y = (16843 * r as u32 + 33030 * g as u32 + 6423 * b as u32 + 128) >> 16;
+    (y + 16).min(255) as u8
+}
+
+/// 彩色帧 → 灰度视图（新分配）。M1 背景建模/差分用。
+pub fn rgb_to_gray(rgb: &RgbImage) -> GrayImage {
+    let (w, h) = rgb.dimensions();
+    let mut out = GrayImage::new(w, h);
+    let src = rgb.as_raw();
+    let dst = out.as_mut();
+    for (i, px) in src.chunks_exact(3).enumerate() {
+        dst[i] = rgb_to_gray_value(px[0], px[1], px[2]);
+    }
+    out
+}
+
+/// 彩色帧 → 灰度，写入调用方提供的缓冲（热循环零再分配）。
+/// `dst` 长度不足时自动 resize；返回是否发生扩容。
+pub fn rgb_to_gray_into(rgb: &RgbImage, dst: &mut GrayImage) {
+    let (w, h) = rgb.dimensions();
+    if dst.dimensions() != (w, h) {
+        *dst = GrayImage::new(w, h);
+    }
+    let src = rgb.as_raw();
+    let out = dst.as_mut();
+    for (i, px) in src.chunks_exact(3).enumerate() {
+        out[i] = rgb_to_gray_value(px[0], px[1], px[2]);
+    }
+}
+
 /// 顺序解码帧流：按 sample_fps 采样，可限定 ROI 与时间范围。
+/// `color=true` 时用 `next_rgb_frame*` 取彩色原帧；
+/// `color=false` 时用 `next_frame*` 取灰度帧。混用会因帧字节数不符而报错。
 pub struct FrameReader {
     child: Child,
     stdout: ChildStdout,
     width: u32,
     height: u32,
     frame_bytes: usize,
+    channels: usize,
     next_index: u64,
     sample_interval: f64,
     start_t: f64,
@@ -43,6 +95,10 @@ pub struct FrameReaderSpec<'a> {
     /// 已知的裁剪前尺寸（ROI 尺寸或视频原尺寸，来自 M0 元数据）。
     /// Some 时直接计算输出尺寸，省去一次 ffprobe 子进程；None 时回退探测。
     pub src_size: Option<(u32, u32)>,
+    /// true = 输出 rgb24 彩色原帧（M1 Pass 2，供 OCR/去重）；
+    /// false = 输出 gray（M1 Pass 1 背景建模，只需灰度，省 2/3 管道带宽）。
+    /// v0.3.0 新增；默认调用方显式指定。
+    pub color: bool,
 }
 
 impl FrameReader {
@@ -67,8 +123,9 @@ impl FrameReader {
         if spec.out_width > 0 {
             filters.push(format!("scale={}:{}", spec.out_width, -2));
         }
-        filters.push("format=gray".into());
-        cmd.args(["-vf", &filters.join(","), "-an", "-sn", "-f", "rawvideo", "-pix_fmt", "gray", "pipe:1"]);
+        let fmt = if spec.color { "rgb24" } else { "gray" };
+        filters.push(format!("format={fmt}"));
+        cmd.args(["-vf", &filters.join(","), "-an", "-sn", "-f", "rawvideo", "-pix_fmt", fmt, "pipe:1"]);
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).stdin(Stdio::null());
 
         let mut child = cmd.spawn().map_err(|e| tool_missing("ffmpeg", &e))?;
@@ -92,7 +149,8 @@ impl FrameReader {
             Some((w, h)) => out_size_from(w, h, spec.out_width),
             None => probe_out_size(spec.video, spec.roi, spec.out_width)?,
         };
-        let frame_bytes = (width as usize) * (height as usize);
+        let channels = if spec.color { 3 } else { 1 };
+        let frame_bytes = (width as usize) * (height as usize) * channels;
         if frame_bytes == 0 {
             child.kill().ok();
             return Err(HseError::external("ffmpeg", "输出帧尺寸为 0"));
@@ -104,6 +162,7 @@ impl FrameReader {
             width,
             height,
             frame_bytes,
+            channels,
             next_index: 0,
             sample_interval: 1.0 / spec.sample_fps,
             start_t: spec.start_t,
@@ -114,19 +173,14 @@ impl FrameReader {
 
     pub fn size(&self) -> (u32, u32) { (self.width, self.height) }
 
-    /// 读取下一帧；流结束返回 None。每帧新分配缓冲。
-    pub fn next_frame(&mut self) -> Result<Option<GrayFrame>> {
-        self.next_frame_recycle(None)
-    }
+    /// 本流是否为彩色（rgb24）。
+    pub fn is_color(&self) -> bool { self.channels == 3 }
 
-    /// 读取下一帧，回收上一帧的缓冲（热循环稳态零分配）。
-    /// 调用方消费完上一帧后把其 `img` 传回（所有权交还）；
-    /// 传 None 时退化为新分配。背景建模等需要保留帧的场景用 next_frame。
-    pub fn next_frame_recycle(&mut self, prev: Option<GrayImage>) -> Result<Option<GrayFrame>> {
+    /// 读取一帧原始字节，回收上一帧缓冲（内部共用）。
+    fn read_raw(&mut self, prev: Option<Vec<u8>>) -> Result<Option<Vec<u8>>> {
         if self.finished { return Ok(None); }
         let mut buf = match prev {
-            Some(img) => {
-                let mut v = img.into_raw();
+            Some(mut v) => {
                 v.clear();
                 v.resize(self.frame_bytes, 0); // 容量复用，仅补长度
                 v
@@ -134,28 +188,63 @@ impl FrameReader {
             None => vec![0u8; self.frame_bytes],
         };
         match self.stdout.read_exact(&mut buf) {
-            Ok(()) => {}
+            Ok(()) => Ok(Some(buf)),
             Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
                 self.finished = true;
                 self.reap();
-                return Ok(None);
+                Ok(None)
             }
             Err(e) => {
                 self.finished = true;
                 let stderr = self.drain_stderr();
                 self.reap();
-                return Err(HseError::external("ffmpeg", format!("管道读取失败: {e}; {stderr}")));
+                Err(HseError::external("ffmpeg", format!("管道读取失败: {e}; {stderr}")))
             }
         }
-        let img = GrayImage::from_raw(self.width, self.height, buf)
-            .ok_or_else(|| HseError::Image("灰度帧构造失败".into()))?;
+    }
+
+    #[inline]
+    fn stamp(&mut self) -> (u64, f64) {
         let idx = self.next_index;
         self.next_index += 1;
-        Ok(Some(GrayFrame {
-            t: self.start_t + idx as f64 * self.sample_interval,
-            frame_index: idx,
-            img,
-        }))
+        (idx, self.start_t + idx as f64 * self.sample_interval)
+    }
+
+    /// 读取下一帧灰度图；流结束返回 None。每帧新分配缓冲。
+    /// 仅在 `color=false` 的流上可用。
+    pub fn next_frame(&mut self) -> Result<Option<GrayFrame>> {
+        self.next_frame_recycle(None)
+    }
+
+    /// 读取下一帧灰度图，回收上一帧的缓冲（热循环稳态零分配）。
+    /// 调用方消费完上一帧后把其 `img` 传回（所有权交还）；
+    /// 传 None 时退化为新分配。背景建模等需要保留帧的场景用 next_frame。
+    pub fn next_frame_recycle(&mut self, prev: Option<GrayImage>) -> Result<Option<GrayFrame>> {
+        if self.channels != 1 {
+            return Err(HseError::ConfigInvalid("彩色流请用 next_rgb_frame_recycle".into()));
+        }
+        let Some(buf) = self.read_raw(prev.map(|i| i.into_raw()))? else { return Ok(None) };
+        let img = GrayImage::from_raw(self.width, self.height, buf)
+            .ok_or_else(|| HseError::Image("灰度帧构造失败".into()))?;
+        let (frame_index, t) = self.stamp();
+        Ok(Some(GrayFrame { t, frame_index, img }))
+    }
+
+    /// 读取下一帧彩色原帧（v0.3.0，M1 Pass 2）。仅在 `color=true` 的流上可用。
+    pub fn next_rgb_frame(&mut self) -> Result<Option<RgbFrame>> {
+        self.next_rgb_frame_recycle(None)
+    }
+
+    /// 读取下一帧彩色原帧，回收上一帧缓冲（热循环稳态零分配）。
+    pub fn next_rgb_frame_recycle(&mut self, prev: Option<RgbImage>) -> Result<Option<RgbFrame>> {
+        if self.channels != 3 {
+            return Err(HseError::ConfigInvalid("灰度流请用 next_frame_recycle".into()));
+        }
+        let Some(buf) = self.read_raw(prev.map(|i| i.into_raw()))? else { return Ok(None) };
+        let img = RgbImage::from_raw(self.width, self.height, buf)
+            .ok_or_else(|| HseError::Image("彩色帧构造失败".into()))?;
+        let (frame_index, t) = self.stamp();
+        Ok(Some(RgbFrame { t, frame_index, img }))
     }
 
     fn drain_stderr(&mut self) -> String {
@@ -347,8 +436,40 @@ mod tests {
             start_t: 0.0,
             duration_limit: None,
             src_size: None,
+            color: false,
         });
         assert!(r.is_err());
+    }
+
+    #[test]
+    fn gray_conversion_matches_bt601_limited() {
+        // BT.601 limited range：纯白 → 235（不是 255），纯黑 → 16。
+        // 系数已含 219/255 压缩（16843+33030+6423 = 56296 ≈ 0.859×65536），
+        // 故白点 (56296*255+128)>>16 = 219，再 +16 = 235。
+        // 与 ffmpeg `format=gray` 默认（swscale srcRange=0/dstRange=0）一致；
+        // 实测 Y_lim → rgb24 → 本函数 的往返误差在 ±1 灰度级内。
+        assert_eq!(rgb_to_gray_value(255, 255, 255), 235);
+        assert_eq!(rgb_to_gray_value(0, 0, 0), 16);
+        // 纯绿权重最大（0.587），应显著高于纯红/纯蓝
+        let g = rgb_to_gray_value(0, 255, 0);
+        assert!(g > rgb_to_gray_value(255, 0, 0));
+        assert!(g > rgb_to_gray_value(0, 0, 255));
+        // 中性灰阶单调
+        assert!(rgb_to_gray_value(128, 128, 128) > rgb_to_gray_value(64, 64, 64));
+    }
+
+    #[test]
+    fn rgb_to_gray_into_reuses_buffer() {
+        let rgb = RgbImage::from_pixel(4, 3, image::Rgb([200, 100, 50]));
+        let mut dst = GrayImage::new(4, 3);
+        rgb_to_gray_into(&rgb, &mut dst);
+        let expect = rgb_to_gray_value(200, 100, 50);
+        assert!(dst.pixels().all(|p| p.0[0] == expect));
+        // 尺寸变化时自动重建
+        let rgb2 = RgbImage::from_pixel(2, 2, image::Rgb([0, 0, 0]));
+        rgb_to_gray_into(&rgb2, &mut dst);
+        assert_eq!(dst.dimensions(), (2, 2));
+        assert_eq!(rgb_to_gray(&rgb2).dimensions(), (2, 2));
     }
 
     #[test]

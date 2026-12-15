@@ -373,6 +373,61 @@ pub fn crop_rotate(img: &[u8], w: usize, h: usize, quad: &[Pt; 4]) -> Option<(Ve
     Some((out, width, height))
 }
 
+/// DB `_CropRotate` **彩色版**（v0.3.0 主路径）：
+/// 四点框透视矫正为水平矩形裁剪图，保留 RGB 三通道。
+/// 输入 RGB HWC (w, h)；退化框返回 None。
+pub fn crop_rotate_rgb(img: &[u8], w: usize, h: usize, quad: &[Pt; 4]) -> Option<(Vec<u8>, usize, usize)> {
+    debug_assert_eq!(img.len(), w * h * 3);
+    let dist = |a: Pt, b: Pt| ((a.0 - b.0).powi(2) + (a.1 - b.1).powi(2)).sqrt();
+    let width = dist(quad[0], quad[1]).max(dist(quad[3], quad[2])) as usize;
+    let height = dist(quad[0], quad[3]).max(dist(quad[1], quad[2])) as usize;
+    if width == 0 || height == 0 { return None; }
+
+    let dst: [Pt; 4] = [
+        (0.0, 0.0),
+        (width as f64, 0.0),
+        (width as f64, height as f64),
+        (0.0, height as f64),
+    ];
+    let m = perspective_matrix(&dst, quad)?;
+    let mut out = vec![0u8; width * height * 3];
+    for y in 0..height {
+        for x in 0..width {
+            let (sx, sy) = apply_perspective(&m, x as f64, y as f64)?;
+            let px = sample_bilinear_rgb(img, w, h, sx, sy);
+            let o = (y * width + x) * 3;
+            out[o] = px[0]; out[o + 1] = px[1]; out[o + 2] = px[2];
+        }
+    }
+    Some((out, width, height))
+}
+
+/// RGB 双线性采样（边界 clamp）。三通道各自插值，保留颜色对比。
+pub fn sample_bilinear_rgb(img: &[u8], w: usize, h: usize, x: f64, y: f64) -> [u8; 3] {
+    if w == 0 || h == 0 { return [0, 0, 0]; }
+    let x = x.clamp(0.0, w as f64 - 1.0);
+    let y = y.clamp(0.0, h as f64 - 1.0);
+    let x0 = x.floor() as usize;
+    let y0 = y.floor() as usize;
+    let x1 = (x0 + 1).min(w - 1);
+    let y1 = (y0 + 1).min(h - 1);
+    let fx = x - x0 as f64;
+    let fy = y - y0 as f64;
+    let i00 = (y0 * w + x0) * 3;
+    let i01 = (y0 * w + x1) * 3;
+    let i10 = (y1 * w + x0) * 3;
+    let i11 = (y1 * w + x1) * 3;
+    let mut out = [0u8; 3];
+    for c in 0..3 {
+        let v = img[i00 + c] as f64 * (1.0 - fx) * (1.0 - fy)
+            + img[i01 + c] as f64 * fx * (1.0 - fy)
+            + img[i10 + c] as f64 * (1.0 - fx) * fy
+            + img[i11 + c] as f64 * fx * fy;
+        out[c] = v.round().clamp(0.0, 255.0) as u8;
+    }
+    out
+}
+
 /// 灰度双线性采样（边界 clamp，等效 cv2 INTER_LINEAR + BORDER_CONSTANT 近似）。
 pub fn sample_bilinear_gray(img: &[u8], w: usize, h: usize, x: f64, y: f64) -> u8 {
     if w == 0 || h == 0 { return 0; }
@@ -537,6 +592,37 @@ mod tests {
         let (out, ow, oh) = crop_rotate(&img, w, h, &quad).unwrap();
         assert_eq!((ow, oh), (5, 3));
         assert_eq!(out[0], img[2 * w + 1]);
+    }
+
+    #[test]
+    fn crop_rotate_rgb_axis_aligned() {
+        // 8x8 彩色渐变，裁剪 (1,2)-(6,5)：尺寸与左上像素应与源一致
+        let (w, h) = (8, 8);
+        let img: Vec<u8> = (0..w * h * 3).map(|i| (i % 256) as u8).collect();
+        let quad: [Pt; 4] = [(1.0, 2.0), (6.0, 2.0), (6.0, 5.0), (1.0, 5.0)];
+        let (out, ow, oh) = crop_rotate_rgb(&img, w, h, &quad).unwrap();
+        assert_eq!((ow, oh), (5, 3));
+        assert_eq!(out.len(), 5 * 3 * 3);
+        let src = (2 * w + 1) * 3;
+        assert_eq!(&out[0..3], &img[src..src + 3]);
+    }
+
+    #[test]
+    fn crop_rotate_rgb_degenerate_none() {
+        let img = vec![0u8; 4 * 4 * 3];
+        // 零宽框
+        let quad: [Pt; 4] = [(1.0, 1.0), (1.0, 1.0), (1.0, 3.0), (1.0, 3.0)];
+        assert!(crop_rotate_rgb(&img, 4, 4, &quad).is_none());
+    }
+
+    #[test]
+    fn sample_bilinear_rgb_clamps() {
+        let img = vec![10u8, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120];
+        // 2x2，越界采样应 clamp 到边缘而非 panic
+        assert_eq!(sample_bilinear_rgb(&img, 2, 2, -5.0, -5.0), [10, 20, 30]);
+        assert_eq!(sample_bilinear_rgb(&img, 2, 2, 99.0, 99.0), [100, 110, 120]);
+        // 空图安全
+        assert_eq!(sample_bilinear_rgb(&[], 0, 0, 0.0, 0.0), [0, 0, 0]);
     }
 
     #[test]

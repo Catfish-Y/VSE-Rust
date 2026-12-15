@@ -1,5 +1,8 @@
 //! hse-grid: M3 网格编排（FR-M3-01~03）。
 //! 把条带拼成 ≤ max_cols×max_rows 网格，推理调用从 N 压到 ⌈N/cells⌉。
+//!
+//! v0.3.0：画布改为 **RGB 彩色**（条带已是彩色原帧），底色中性灰 128。
+//! runtime=onnx 时流水线强制 enabled=false（逐条带 1x1），此路径主要服务 VLM 档。
 
 use std::path::Path;
 
@@ -7,7 +10,7 @@ use hse_core::config::GridConfig;
 use hse_core::contract::{GridCell, GridEntry, GridSet, StripSet};
 use hse_core::error::{HseError, Result};
 use hse_core::workdir::WorkDir;
-use image::{GrayImage, Luma};
+use image::RgbImage;
 
 /// 打包网格。enabled=false 时每条条带独立成 1x1 网格（逐条带模式，FR-M3-03），
 /// 下游 M4 对两种模式无感知。
@@ -37,12 +40,13 @@ pub fn pack_grids(strips: &StripSet, root: &Path, cfg: &GridConfig, wd: &WorkDir
             (cfg.target_size as f64 / width as f64).min(cfg.target_size as f64 / height as f64)
         } else { 1.0 };
 
+        let fill = image::Rgb([128, 128, 128]);
         let mut canvas = if scale < 1.0 {
             width = (width as f64 * scale) as u32;
             height = (height as f64 * scale) as u32;
-            GrayImage::from_pixel(width.max(1), height.max(1), Luma([255]))
+            RgbImage::from_pixel(width.max(1), height.max(1), fill)
         } else {
-            GrayImage::from_pixel(width, height, Luma([255]))
+            RgbImage::from_pixel(width, height, fill)
         };
 
         let mut cells = Vec::with_capacity(chunk.len());
@@ -80,13 +84,13 @@ pub fn pack_grids(strips: &StripSet, root: &Path, cfg: &GridConfig, wd: &WorkDir
     Ok(set)
 }
 
-fn blit(canvas: &mut GrayImage, img: &GrayImage, ox: u32, oy: u32) {
+fn blit(canvas: &mut RgbImage, img: &RgbImage, ox: u32, oy: u32) {
     for y in 0..img.height() {
         for x in 0..img.width() {
             let dx = ox + x;
             let dy = oy + y;
             if dx < canvas.width() && dy < canvas.height() {
-                canvas.put_pixel(dx, dy, img.get_pixel(x, y).to_owned());
+                canvas.put_pixel(dx, dy, *img.get_pixel(x, y));
             }
         }
     }
@@ -103,7 +107,7 @@ mod tests {
         let mut strips = Vec::new();
         for i in 0..n {
             let name = format!("strip_{:04}.png", i + 1);
-            GrayImage::from_pixel(100, 20, Luma([0])).save(strips_dir.join(&name)).unwrap();
+            RgbImage::from_pixel(100, 20, image::Rgb([0, 0, 0])).save(strips_dir.join(&name)).unwrap();
             strips.push(StripEntry {
                 strip_id: format!("s{:04}", i + 1),
                 image: format!("strips/{name}"),
