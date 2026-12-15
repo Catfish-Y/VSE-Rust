@@ -128,7 +128,9 @@ fi
 
 # ── 3b. bzip2（静态库）──────────────────────────────────────────────────────
 # bzip2 无 configure，直接给 Makefile 传交叉变量；只建 libbz2.a，不建命令行工具。
-# 上游不产 pkg-config 文件，这里手写一份供 FFmpeg configure 使用。
+# 上游不产 pkg-config 文件，这里手写一份保持三库布局一致；但 FFmpeg 9.1 的
+# bzlib 探测不走 pkg-config（见下方 configure_args 前的说明），真正生效的是
+# --extra-cflags/-L 显式路径。
 say "构建 bzip2 ${BZIP2_VERSION}（静态）"
 bz2_prefix="$work/bzip2-prefix"
 if [ ! -f "$bz2_prefix/lib/libbz2.a" ]; then
@@ -175,11 +177,17 @@ CROSS
   python3 "$work/tools/meson/meson.py" install -C "$work/build-dav1d"
 fi
 # PKG_CONFIG_LIBDIR 覆盖默认搜索路径（避免误用宿主 Ubuntu 的 .pc）；
-# 三个自建库的 .pc 全部列入，FFmpeg configure 靠它们找到静态库。
+# 三个自建库的 .pc 全部列入。zlib/libdav1d 走 check_pkg_config 主路径靠它们；
+# bzlib 例外（不走 pkg-config），靠 configure_args 的显式 -I/-L。
 export PKG_CONFIG_LIBDIR="$dav1d_prefix/lib/pkgconfig:$zlib_prefix/lib/pkgconfig:$bz2_prefix/lib/pkgconfig"
 export PKG_CONFIG_PATH="$PKG_CONFIG_LIBDIR"
 # 交叉编译时 pkg-config 默认拒绝非宿主前缀，必须显式放行
 export PKG_CONFIG_SYSROOT_DIR=""
+# 注意：FFmpeg 9.1 的 bzlib 探测不走 pkg-config（configure:
+# `enabled bzlib && check_lib bzlib bzlib.h BZ2_bzlibVersion -lbz2`），
+# 只认编译器/链接器默认搜索路径；zlib 有 check_pkg_config 主路径所以 .pc 够用。
+# 因此 bzip2-prefix 必须显式进 --extra-cflags/-L（下方 configure_args），
+# 否则 CI 交叉编译报 "bzlib requested but not found"（首轮 CI 实测踩坑）。
 
 # ── 4. FFmpeg 组件白名单 ────────────────────────────────────────────────────
 # 容器：mp4/mov/m4v、mkv/webm、avi、ts/mts/m2ts、flv、wmv/asf、mpg、rm/rmvb
@@ -216,7 +224,8 @@ configure_args=(
   --enable-cross-compile --arch=x86_64 --target-os=mingw32
   --cross-prefix="$cross_prefix" --cc="$cc"
   --pkg-config=pkg-config --pkg-config-flags=--static
-  --extra-ldflags=-static
+  --extra-cflags="-I$bz2_prefix/include"
+  --extra-ldflags="-L$bz2_prefix/lib -static"
   --disable-everything --disable-autodetect --disable-network --disable-doc
   --disable-debug --disable-ffplay --disable-avdevice --disable-shared --enable-static
   --disable-gpl --disable-nonfree
