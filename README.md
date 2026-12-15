@@ -55,8 +55,9 @@ pwsh scripts/fetch-models.ps1 -Dest third_party/models           # 三档全下�
 pwsh scripts/fetch-models.ps1 -Dest third_party/models -Tiers small
 ```
 
-> FFmpeg 产物清单 `scripts/ffmpeg-asset.psd1` 的校验值需由首次 `ffmpeg.yml`
-> 构建后回填；未回填时 fetch 脚本会明确拒绝下载，不放行未校验的二进制。
+> FFmpeg 产物清单 `scripts/ffmpeg-asset.psd1` 的校验值由首次 CI **自动引导回填**：
+> 检测到未回填时自动调用 `ffmpeg.yml` 构建+冒烟+发布，并把实测值以 `[skip ci]`
+> 提交写回清单，无需人工步骤。未回填窗口内 fetch 脚本会拒绝下载（不放行未校验二进制）。
 > 本地已有可用 ffmpeg 时，直接设 `HSE_FFMPEG` / `HSE_FFPROBE` 即可。
 
 > CI 与 Release 自动下载全部资产，**本地无需预先准备即可推送构建**。

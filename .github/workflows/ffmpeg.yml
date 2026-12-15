@@ -7,20 +7,40 @@ name: FFmpeg (lean LGPL)
 #   把二者解耦后，日常 CI 只下载已发布的精简包（秒级），
 #   只有构建配方（scripts/build-ffmpeg.sh / ffmpeg-versions.sh）变更时才重编。
 #
-# 触发方式：
-#   1. 手动 workflow_dispatch（首次构建、换版本、改白名单后用）；
-#   2. push 到 main 且改动了构建配方 → 自动重编（产物 tag 由 Recipe 决定）。
+# 触发方式（全自动，无需人工干预）：
+#   1. push 到 main 且改动了构建配方 → 自动重编（产物 tag 由 Recipe 决定）；
+#   2. workflow_call：ci.yml 检测到清单未回填时自动调用（首次引导）；
+#   3. 手动 workflow_dispatch（换版本、改白名单后主动重编用）。
 #
-# 产物发布后必须把日志里的字节数 + SHA256 回填 scripts/ffmpeg-asset.psd1，
-# 否则 fetch-ffmpeg.ps1 会拒绝下载（不放行未校验的二进制）。
+# 回填也是自动的：backfill job 在冒烟通过后计算字节数 + SHA256，
+# 直接改写 scripts/ffmpeg-asset.psd1 并以 [skip ci] 提交推回触发分支。
+# 等待中的 CI（resolve-ffmpeg.ps1 轮询）看到回填提交后重新 checkout 继续。
+# 只有 workflow_call（PR 场景无写权限）不回填，改为输出 manifest 供调用方使用。
 
 on:
   workflow_dispatch:
     inputs:
       publish:
-        description: "冒烟通过后发布为 GitHub Release（首次构建必须勾选）"
+        description: "冒烟通过后发布为 GitHub Release"
         type: boolean
         default: true
+  workflow_call:
+    inputs:
+      bootstrap:
+        description: "CI 引导模式：冒烟通过后发布产物并回填清单（调用方检测到未回填时传 true）"
+        type: boolean
+        default: false
+      backfill_ref:
+        description: "回填提交推回的分支（tag 触发时 GITHUB_REF 是 tag，调用方需显式传默认分支）"
+        type: string
+        default: ""
+    outputs:
+      tag:
+        description: "产物 tag（如 ffmpeg-9.1-hse1）"
+        value: ${{ jobs.cross.outputs.tag }}
+      archive:
+        description: "归档文件名"
+        value: ${{ jobs.cross.outputs.archive }}
   push:
     branches: [main, master]
     paths:
@@ -31,6 +51,12 @@ on:
 
 permissions:
   contents: write
+
+# 同一配方的构建串行化：避免 push 与 workflow_call 并发时重复构建/发布同一 tag。
+# 分组不含 ref：main push 与 PR 引导共用同一队列（产物只有一份）。
+concurrency:
+  group: ffmpeg-lean-build
+  cancel-in-progress: false
 
 jobs:
   cross:
@@ -115,8 +141,35 @@ jobs:
     name: Smoke on Windows (真实功能验证)
     runs-on: windows-latest
     needs: cross
+    outputs:
+      filled: ${{ steps.manifest.outputs.filled }}
     steps:
       - uses: actions/checkout@v4
+
+      # 构建期间清单可能已被并发 run 回填。此时校验「已回填值 == 本次构建产物」：
+      # 一致 → 后续 backfill/publish 跳过（产物已发布，直接复用）；
+      # 不一致 → 构建不可复现或配方漂移，直接失败（绝不能放行与清单不符的二进制）。
+      - name: Check manifest already filled
+        id: manifest
+        shell: pwsh
+        run: |
+          $m = Import-PowerShellDataFile -Path scripts/ffmpeg-asset.psd1
+          $unfilled = @($m.Files | Where-Object { $_.Size -le 0 -or [string]::IsNullOrWhiteSpace($_.Sha256) })
+          $filled = ($unfilled.Count -eq 0)
+          if ($filled) {
+            foreach ($e in $m.Files) {
+              $p = Join-Path "dist/ffmpeg" $e.Name
+              if (-not (Test-Path $p)) { throw "已回填清单中的文件缺失: $($e.Name)" }
+              $len = (Get-Item $p).Length
+              $sha = (Get-FileHash -Path $p -Algorithm SHA256).Hash.ToLower()
+              if ($len -ne $e.Size -or $sha -ne $e.Sha256.ToLower()) {
+                throw "构建产物与已回填清单不一致（$($e.Name)）：构建不可复现或配方已漂移"
+              }
+            }
+            Write-Host "本次构建与已回填清单逐字节一致，复用已发布产物"
+          }
+          "filled=$($filled.ToString().ToLower())" | Out-File -Append $env:GITHUB_OUTPUT -Encoding ascii
+          Write-Host "清单已回填: $filled"
 
       - uses: actions/download-artifact@v4
         with:
@@ -163,14 +216,101 @@ jobs:
           retention-days: 14
           if-no-files-found: error
 
+  # 自动回填：冒烟通过后把实测 Size/Sha256 写回 scripts/ffmpeg-asset.psd1。
+  # 从此 fetch-ffmpeg.ps1 的"未回填拒绝"门禁只在首次引导窗口内生效，
+  # 之后所有 CI/Release/本地都直接走已校验清单，无需任何人工步骤。
+  backfill:
+    name: Backfill manifest (auto-commit)
+    runs-on: ubuntu-latest
+    needs: [cross, smoke]
+    # 回填目标分支：调用方显式指定（release tag 场景）优先，否则用触发 ref。
+    # 仅主分支回填；tag/PR ref 不匹配时自然跳过。
+    # 已被并发 run 回填（smoke.outputs.filled=true）则跳过，避免重复提交/发布
+    if: >-
+      needs.smoke.outputs.filled == 'false' &&
+      ((inputs.backfill_ref || github.ref_name) == 'main' ||
+       (inputs.backfill_ref || github.ref_name) == 'master')
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.backfill_ref || github.ref_name }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: ffmpeg-lean-verified
+          path: dl
+
+      - name: Compute & write manifest
+        run: |
+          set -euo pipefail
+          archive="${{ needs.cross.outputs.archive }}"
+          rm -rf x && mkdir x
+          unzip -q "dl/$archive" -d x
+          python3 - <<'PY'
+          import hashlib, os, re
+          path = 'scripts/ffmpeg-asset.psd1'
+          src = open(path, encoding='utf-8-sig').read()
+          names = re.findall(r"Name\s*=\s*'([^']+)'", src)
+          assert names, 'psd1 中未找到 Files 条目'
+          changed = False
+          for name in names:
+              p = os.path.join('x', name)
+              size = os.path.getsize(p)
+              sha = hashlib.sha256(open(p, 'rb').read()).hexdigest()
+              # 只替换该条目行内的 Size/Sha256，保留对齐与其余内容
+              pat = re.compile(
+                  r"(@\{\s*Name\s*=\s*'" + re.escape(name) + r"';\s*Size\s*=\s*)\d+(;\s*Sha256\s*=\s*')[^']*(')",
+              )
+              new, n = pat.subn(lambda m: f"{m.group(1)}{size}{m.group(2)}{sha}{m.group(3)}", src)
+              assert n == 1, f'条目匹配异常: {name} (n={n})'
+              if new != src:
+                  changed = True
+              src = new
+          open(path, 'w', encoding='utf-8', newline='\n').write(src)
+          print('回填完成' if changed else '清单已是最新，无需改动')
+          open('/tmp/changed', 'w').write('1' if changed else '0')
+          PY
+
+      - name: Commit & push (skip ci)
+        run: |
+          set -euo pipefail
+          if [ "$(cat /tmp/changed)" != "1" ]; then
+            echo "清单无变化，跳过提交"; exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add scripts/ffmpeg-asset.psd1
+          git commit -m "chore(ffmpeg): 自动回填 ${{ needs.cross.outputs.tag }} 产物校验值 [skip ci]"
+          # 推回目标分支（tag 场景由调用方传 backfill_ref=默认分支）；
+          # 分支可能在构建期间前进（其他 push / 并发回填），rebase 重试。
+          # psd1 若被并发改动则放弃——等待中的 CI 会用新清单。
+          target="${{ inputs.backfill_ref || github.ref_name }}"
+          for i in 1 2 3; do
+            if git push origin "HEAD:$target"; then exit 0; fi
+            git fetch origin "$target"
+            git rebase "origin/$target" || {
+              git rebase --abort || true
+              echo "rebase 冲突（清单已被并发更新），放弃本次回填"; exit 0;
+            }
+          done
+          echo "推送重试耗尽"; exit 1
+
   publish:
     name: Publish lean FFmpeg release
     runs-on: ubuntu-latest
-    needs: [cross, smoke]
-    # 手动触发看 inputs.publish；配方变更 push 触发时默认发布
+    needs: [cross, smoke, backfill]
+    # 手动触发看 inputs.publish；配方变更 push 默认发布；
+    # CI 引导 call（bootstrap=true）也发布——fetch 需要从 Release 下载。
+    # 清单已回填（filled=true，含并发 run 已发布）时跳过，避免同 tag 重复发布。
+    # backfill 被跳过（PR call / 已回填）时仍允许运行：skipped 不算失败。
     if: >-
-      github.event_name == 'push' ||
-      (github.event_name == 'workflow_dispatch' && inputs.publish)
+      always() &&
+      needs.cross.result == 'success' && needs.smoke.result == 'success' &&
+      needs.smoke.outputs.filled == 'false' &&
+      (needs.backfill.result == 'success' || needs.backfill.result == 'skipped') &&
+      (github.event_name == 'push' ||
+       (github.event_name == 'workflow_call' && inputs.bootstrap) ||
+       (github.event_name == 'workflow_dispatch' && inputs.publish))
     steps:
       - uses: actions/checkout@v4
 

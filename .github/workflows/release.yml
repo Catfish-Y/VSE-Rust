@@ -235,13 +235,60 @@ jobs:
           retention-days: 1
           if-no-files-found: error
 
+  # FFmpeg 清单探测（与 ci.yml 同源）：未回填时回退路径先自动引导
+  ffmpeg-state:
+    name: Probe FFmpeg manifest
+    runs-on: ubuntu-latest
+    outputs:
+      filled: ${{ steps.probe.outputs.filled }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: probe
+        shell: pwsh
+        run: |
+          $m = Import-PowerShellDataFile -Path scripts/ffmpeg-asset.psd1
+          $unfilled = @($m.Files | Where-Object { $_.Size -le 0 -or [string]::IsNullOrWhiteSpace($_.Sha256) })
+          $filled = ($unfilled.Count -eq 0)
+          "filled=$($filled.ToString().ToLower())" | Out-File -Append $env:GITHUB_OUTPUT -Encoding ascii
+          Write-Host "FFmpeg 清单已回填: $filled"
+
+  # 首次引导（仅回退路径且清单未回填）：构建+冒烟+发布+自动回填。
+  # tag 触发时 GITHUB_REF 是 tag，显式传 backfill_ref 让回填推回默认分支。
+  ffmpeg-bootstrap:
+    name: Bootstrap FFmpeg (first time only)
+    needs: [reuse, ffmpeg-state]
+    if: needs.reuse.outputs.hit != 'true' && needs.ffmpeg-state.outputs.filled == 'false'
+    uses: ./.github/workflows/ffmpeg.yml
+    with:
+      bootstrap: true
+      backfill_ref: ${{ github.event.repository.default_branch }}
+    permissions:
+      contents: write
+
   build:
     name: Build & Package (windows-x64)
     runs-on: windows-latest
-    needs: [reuse, smoke]
-    if: needs.reuse.outputs.hit != 'true'
+    needs: [reuse, smoke, ffmpeg-state, ffmpeg-bootstrap]
+    if: >-
+      always() &&
+      needs.reuse.outputs.hit != 'true' && needs.smoke.result == 'success' &&
+      (needs.ffmpeg-bootstrap.result == 'success' || needs.ffmpeg-bootstrap.result == 'skipped')
     steps:
       - uses: actions/checkout@v4
+
+      # 同步默认分支最新 FFmpeg 清单（引导回填提交可能晚于 tag/checkout）
+      - name: Sync FFmpeg manifest
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $branch = gh api "repos/$env:GITHUB_REPOSITORY" --jq '.default_branch'
+          gh api "repos/$env:GITHUB_REPOSITORY/contents/scripts/ffmpeg-asset.psd1?ref=$branch" --jq '.content' |
+            ForEach-Object { [System.IO.File]::WriteAllBytes("scripts/ffmpeg-asset.psd1", [Convert]::FromBase64String(($_ -join ''))) }
+          $m = Import-PowerShellDataFile -Path scripts/ffmpeg-asset.psd1
+          $unfilled = @($m.Files | Where-Object { $_.Size -le 0 -or [string]::IsNullOrWhiteSpace($_.Sha256) })
+          if ($unfilled.Count -gt 0) { throw "FFmpeg 清单仍未回填，无法产出发布包" }
+          Write-Host "已同步 $branch 最新 FFmpeg 清单"
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable

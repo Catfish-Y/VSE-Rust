@@ -20,9 +20,11 @@ pwsh scripts/fetch-ffmpeg.ps1 -Dest third_party/ffmpeg
 发布为本仓库的独立 tag（形如 `ffmpeg-9.1-hse1`）。
 清单（tag / URL / 字节数 / SHA256 / 体积上限）见 `scripts/ffmpeg-asset.psd1`。
 
-> **首次构建后需回填校验值**：清单里 `Size = 0` / `Sha256 = ''` 表示尚未回填，
+> **首次引导全自动**：清单里 `Size = 0` / `Sha256 = ''` 表示尚未回填，
 > 此时 fetch 脚本会**明确拒绝下载**（不放行未校验的二进制）。
-> 运行 ffmpeg.yml 后，把日志打印的实测字节数与 SHA256 填回清单即可。
+> 首次 push 时 CI 自动调用 ffmpeg.yml 构建+冒烟+发布，backfill job 把实测
+> 字节数与 SHA256 写回清单并 `[skip ci]` 提交推回 main——无需人工回填。
+> 本地在回填提交落地后 `git pull` 即可正常 fetch。
 
 ### 为什么不用第三方现成包（2026-12-15 实测）
 

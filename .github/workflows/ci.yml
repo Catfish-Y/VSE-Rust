@@ -6,10 +6,46 @@ on:
   pull_request:
     branches: [main, master]
 
+# resolve-ffmpeg.ps1 首次引导需要 dispatch ffmpeg.yml 并轮询其状态
+permissions:
+  contents: read
+  actions: write
+
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # FFmpeg 清单是否已回填（秒级探测）。未回填时 package 会先自动引导
+  # ffmpeg.yml 构建+发布+回填（首次一次性成本），之后所有运行都秒过。
+  ffmpeg-state:
+    name: Probe FFmpeg manifest
+    runs-on: ubuntu-latest
+    outputs:
+      filled: ${{ steps.probe.outputs.filled }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: probe
+        shell: pwsh
+        run: |
+          $m = Import-PowerShellDataFile -Path scripts/ffmpeg-asset.psd1
+          $unfilled = @($m.Files | Where-Object { $_.Size -le 0 -or [string]::IsNullOrWhiteSpace($_.Sha256) })
+          $filled = ($unfilled.Count -eq 0)
+          "filled=$($filled.ToString().ToLower())" | Out-File -Append $env:GITHUB_OUTPUT -Encoding ascii
+          Write-Host "FFmpeg 清单已回填: $filled"
+
+  # 首次引导（仅 push 且清单未回填）：直接调用 ffmpeg.yml 构建+冒烟+发布+回填。
+  # 与 package 的编译/测试并行，不增加日常 CI 时长（已回填时本 job 整体跳过）。
+  # PR 不在此引导（无写权限），由 package 内的 resolve 脚本只读等待 main。
+  ffmpeg-bootstrap:
+    name: Bootstrap FFmpeg (first time only)
+    needs: ffmpeg-state
+    if: github.event_name == 'push' && needs.ffmpeg-state.outputs.filled == 'false'
+    uses: ./.github/workflows/ffmpeg.yml
+    with:
+      bootstrap: true
+    permissions:
+      contents: write
+
   check:
     name: Lint & Test (windows-x64)
     runs-on: windows-latest
@@ -133,9 +169,28 @@ jobs:
   package:
     name: Build & Package (windows-x64)
     runs-on: windows-latest
-    needs: check
+    needs: [check, ffmpeg-state, ffmpeg-bootstrap]
+    # bootstrap 被跳过（已回填 / PR）时照常运行；引导失败则不打包
+    if: >-
+      always() &&
+      needs.check.result == 'success' &&
+      (needs.ffmpeg-bootstrap.result == 'success' || needs.ffmpeg-bootstrap.result == 'skipped')
     steps:
       - uses: actions/checkout@v4
+
+      # 清单保障：push 场景由 ffmpeg-bootstrap job 完成引导（已并行跑完）；
+      # PR 场景在此只读等待主分支引导。已回填时秒过。
+      # 随后无条件同步分支最新 psd1（回填提交可能晚于本 job 的 checkout）。
+      - name: Ensure FFmpeg manifest
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ./scripts/resolve-ffmpeg.ps1 -AllowBootstrap:$false
+          $ref = if ($env:GITHUB_EVENT_NAME -eq 'pull_request') { $env:GITHUB_BASE_REF } else { $env:GITHUB_REF_NAME }
+          gh api "repos/$env:GITHUB_REPOSITORY/contents/scripts/ffmpeg-asset.psd1?ref=$ref" --jq '.content' |
+            ForEach-Object { [System.IO.File]::WriteAllBytes("scripts/ffmpeg-asset.psd1", [Convert]::FromBase64String(($_ -join ''))) }
+          Write-Host "已同步 $ref 最新 FFmpeg 清单"
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
