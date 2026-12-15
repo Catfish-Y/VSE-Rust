@@ -210,7 +210,11 @@ parsers=(h264 hevc av1 vp8 vp9 mpegvideo mpeg4video mjpeg dnxhd h263 vc1)
 # 只有两种输出：rawvideo 管道抽帧、SRT/WebVTT 软字幕导出。
 # PNG 落盘由 Rust image crate 完成（decode.rs / native.rs），不走 ffmpeg，
 # 故不需要 png 编码器与 image2 muxer——白名单越窄，体积与攻击面越小。
-encoders=(rawvideo subrip)
+# srt 与 subrip 是两个独立注册的编码器（输出逐字节一致，本机已实测）：
+# probe.rs 的 export_soft_sub 用 `-c:s srt`，只启用 subrip 会 Unknown encoder 'srt'
+# （第四轮 CI 冒烟实测）。两个都启用，体积增量可忽略。
+# webvtt 编码器配合 webvtt muxer（输入侧已解 webvtt 字幕，输出侧保持对称）。
+encoders=(rawvideo subrip srt webvtt)
 muxers=(rawvideo srt webvtt)
 bsfs=(h264_mp4toannexb hevc_mp4toannexb extract_extradata vp9_superframe_split)
 # ffmpeg 程序在 configure 里有 ffmpeg_select，强制拉入下列滤镜之外的

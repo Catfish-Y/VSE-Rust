@@ -107,7 +107,8 @@ $need = @{
     '-muxers'   = @('rawvideo','srt')
     '-filters'  = @('fps','crop','scale','format')
     '-demuxers' = @('mov','matroska','mpegts','avi')
-    '-encoders' = @('rawvideo','subrip')
+    # srt 与 subrip 是独立编码器：probe.rs 用 -c:s srt，二者都必须在
+    '-encoders' = @('rawvideo','subrip','srt')
 }
 foreach ($k in $need.Keys) {
     $list = & $ff -hide_banner $k 2>&1 | Out-String
