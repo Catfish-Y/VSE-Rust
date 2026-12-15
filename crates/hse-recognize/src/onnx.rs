@@ -790,8 +790,8 @@ mod tests {
     fn det_strip_short_side_strategy() {
         // 720x60 短边 60 ≥ 48：不放大，仅取 32 倍 → 736x64（4.7 万像素）
         assert_eq!(det_resize_strip(720, 60, 48, 1_500_000), (736, 64));
-        // 矮条带 720x30：放大 1.6 倍 → 1152x48
-        assert_eq!(det_resize_strip(720, 30, 48, 1_500_000), (1152, 48));
+        // 矮条带 720x30：放大 1.6 倍 → 1152x48，高取 32 倍 → 1152x64
+        assert_eq!(det_resize_strip(720, 30, 48, 1_500_000), (1152, 64));
         // short_side=0：不放大
         assert_eq!(det_resize_strip(720, 60, 0, 1_500_000), (736, 64));
         // 极端细长在像素上限内收敛
