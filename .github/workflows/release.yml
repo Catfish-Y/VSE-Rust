@@ -283,8 +283,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $branch = gh api "repos/$env:GITHUB_REPOSITORY" --jq '.default_branch'
-          gh api "repos/$env:GITHUB_REPOSITORY/contents/scripts/ffmpeg-asset.psd1?ref=$branch" --jq '.content' |
-            ForEach-Object { [System.IO.File]::WriteAllBytes("scripts/ffmpeg-asset.psd1", [Convert]::FromBase64String(($_ -join ''))) }
+          # 显式判错：管道写法在 API 失败时会写出空文件，报错变成难懂的解析失败
+          $b64 = gh api "repos/$env:GITHUB_REPOSITORY/contents/scripts/ffmpeg-asset.psd1?ref=$branch" --jq '.content'
+          if ($LASTEXITCODE -ne 0 -or -not $b64) { throw "读取 $branch 上的 FFmpeg 清单失败" }
+          [System.IO.File]::WriteAllBytes("scripts/ffmpeg-asset.psd1", [Convert]::FromBase64String(($b64 -join '')))
           $m = Import-PowerShellDataFile -Path scripts/ffmpeg-asset.psd1
           $unfilled = @($m.Files | Where-Object { $_.Size -le 0 -or [string]::IsNullOrWhiteSpace($_.Sha256) })
           if ($unfilled.Count -gt 0) { throw "FFmpeg 清单仍未回填，无法产出发布包" }

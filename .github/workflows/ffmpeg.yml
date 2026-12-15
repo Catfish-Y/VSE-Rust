@@ -47,6 +47,8 @@ on:
       - "scripts/build-ffmpeg.sh"
       - "scripts/ffmpeg-versions.sh"
       - "scripts/smoke-ffmpeg.ps1"
+      - "scripts/normalize-pe.py"
+      - "scripts/ffmpeg-asset.psd1"
       - ".github/workflows/ffmpeg.yml"
 
 permissions:
@@ -146,31 +148,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # 构建期间清单可能已被并发 run 回填。此时校验「已回填值 == 本次构建产物」：
-      # 一致 → 后续 backfill/publish 跳过（产物已发布，直接复用）；
-      # 不一致 → 构建不可复现或配方漂移，直接失败（绝不能放行与清单不符的二进制）。
-      - name: Check manifest already filled
-        id: manifest
-        shell: pwsh
-        run: |
-          $m = Import-PowerShellDataFile -Path scripts/ffmpeg-asset.psd1
-          $unfilled = @($m.Files | Where-Object { $_.Size -le 0 -or [string]::IsNullOrWhiteSpace($_.Sha256) })
-          $filled = ($unfilled.Count -eq 0)
-          if ($filled) {
-            foreach ($e in $m.Files) {
-              $p = Join-Path "dist/ffmpeg" $e.Name
-              if (-not (Test-Path $p)) { throw "已回填清单中的文件缺失: $($e.Name)" }
-              $len = (Get-Item $p).Length
-              $sha = (Get-FileHash -Path $p -Algorithm SHA256).Hash.ToLower()
-              if ($len -ne $e.Size -or $sha -ne $e.Sha256.ToLower()) {
-                throw "构建产物与已回填清单不一致（$($e.Name)）：构建不可复现或配方已漂移"
-              }
-            }
-            Write-Host "本次构建与已回填清单逐字节一致，复用已发布产物"
-          }
-          "filled=$($filled.ToString().ToLower())" | Out-File -Append $env:GITHUB_OUTPUT -Encoding ascii
-          Write-Host "清单已回填: $filled"
-
       - uses: actions/download-artifact@v4
         with:
           name: ffmpeg-lean-cross
@@ -183,6 +160,47 @@ jobs:
           New-Item -ItemType Directory -Force dist/ffmpeg | Out-Null
           Expand-Archive -Path "dl/${{ needs.cross.outputs.archive }}" -DestinationPath dist/ffmpeg -Force
           Get-ChildItem -Recurse dist/ffmpeg | ForEach-Object { Write-Host $_.FullName }
+
+      # 构建期间清单可能已被并发 run 回填。此时校验「已回填值 == 本次构建产物」：
+      # 一致 → 后续 backfill/publish 跳过（产物已发布，直接复用）；
+      # 不一致 → 构建不可复现或配方漂移，直接失败（绝不能放行与清单不符的二进制）。
+      #
+      # 必须在 download + extract **之后**：本步骤要读 dist/ffmpeg 里的实际字节。
+      # 放在前面时 dist/ffmpeg 还不存在，一旦清单已回填就必然报"文件缺失"。
+      #
+      # 清单取分支最新值而非 checkout 快照：workflow_call 的 checkout 固定在
+      # 触发 commit，永远看不到之后落地的回填提交，会导致并发 run 重复发布同一 tag。
+      - name: Check manifest already filled
+        id: manifest
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ref = '${{ inputs.backfill_ref || github.ref_name }}'
+          $b64 = gh api "repos/$env:GITHUB_REPOSITORY/contents/scripts/ffmpeg-asset.psd1?ref=$ref" --jq '.content' 2>$null
+          if ($LASTEXITCODE -eq 0 -and $b64) {
+            [System.IO.File]::WriteAllBytes("scripts/ffmpeg-asset.psd1", [Convert]::FromBase64String(($b64 -join '')))
+            Write-Host "已取 $ref 上的最新清单（可能含并发 run 的回填）"
+          } else {
+            Write-Host "读取远端清单失败，沿用 checkout 快照"
+          }
+          $m = Import-PowerShellDataFile -Path scripts/ffmpeg-asset.psd1
+          $unfilled = @($m.Files | Where-Object { $_.Size -le 0 -or [string]::IsNullOrWhiteSpace($_.Sha256) })
+          $filled = ($unfilled.Count -eq 0)
+          if ($filled) {
+            foreach ($e in $m.Files) {
+              $p = Join-Path "dist/ffmpeg" $e.Name
+              if (-not (Test-Path $p)) { throw "已回填清单中的文件缺失: $($e.Name)" }
+              $len = (Get-Item $p).Length
+              $sha = (Get-FileHash -Path $p -Algorithm SHA256).Hash.ToLower()
+              if ($len -ne $e.Size -or $sha -ne $e.Sha256.ToLower()) {
+                throw "构建产物与已回填清单不一致（$($e.Name)）：构建不可复现或配方已漂移。期望 $($e.Size) B / $($e.Sha256)，实得 $len B / $sha"
+              }
+            }
+            Write-Host "本次构建与已回填清单逐字节一致，复用已发布产物"
+          }
+          "filled=$($filled.ToString().ToLower())" | Out-File -Append $env:GITHUB_OUTPUT -Encoding ascii
+          Write-Host "清单已回填: $filled"
 
       # 精简包没有编码器，造不出测试样本，必须另备一个完整版 ffmpeg。
       # 这里用官方 BtbN LGPL 构建（只取 ffmpeg.exe，不进发布包）。
@@ -266,7 +284,11 @@ jobs:
               if new != src:
                   changed = True
               src = new
-          open(path, 'w', encoding='utf-8', newline='\n').write(src)
+          # 必须写回 UTF-8 **带 BOM**：psd1 含中文注释，Windows PowerShell 5.1 的
+          # Import-PowerShellDataFile 在无 BOM 时按系统 ANSI 解码，中文乱码直接
+          # 导致"无法分析为 PowerShell 数据文件"（本机实测）。原文件带 BOM，
+          # 读时用 utf-8-sig 已剥掉，写回必须补上，否则回填提交会毒化整条链路。
+          open(path, 'w', encoding='utf-8-sig', newline='\n').write(src)
           print('回填完成' if changed else '清单已是最新，无需改动')
           open('/tmp/changed', 'w').write('1' if changed else '0')
           PY

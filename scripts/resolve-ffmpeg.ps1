@@ -72,6 +72,32 @@ function Get-BranchHead {
     return $sha
 }
 
+# 取指定 ref 上的 psd1 到临时文件；成功返回路径，失败返回 $null。
+function Get-RemoteManifest {
+    param([string]$Ref)
+    $tmp = Join-Path ([System.IO.Path]::GetTempPath()) "ffmpeg-asset-$Ref.psd1"
+    if (Test-Path $tmp) { Remove-Item $tmp -Force }
+    $b64 = gh api "repos/$repo/contents/scripts/ffmpeg-asset.psd1?ref=$Ref" --jq '.content' 2>$null
+    if ($LASTEXITCODE -ne 0 -or -not $b64) { return $null }
+    try {
+        [System.IO.File]::WriteAllBytes($tmp, [Convert]::FromBase64String(($b64 -join '')))
+    } catch { return $null }
+    if (-not (Test-Path $tmp)) { return $null }
+    return $tmp
+}
+
+# ── 远端已回填 → 直接取用（不等 head 变化）─────────────────────────────────
+# 本地工作区是触发 commit 的快照，可能落后于分支 head：回填提交常常在本 job
+# 启动**之前**就已落地（bootstrap job 与 package job 并行，前者先跑完）。
+# 此时"等 head 前进"永远不成立——第五轮 CI 实测空等 45 分钟后超时失败。
+# 所以先直接查远端当前内容，已回填就立刻用，与 head 是否变化无关。
+$remoteNow = Get-RemoteManifest -Ref $branch
+if ($remoteNow -and (Test-ManifestFilled -Path $remoteNow)) {
+    Copy-Item $remoteNow $manifestPath -Force
+    Write-Host "远端 $branch 上的清单已回填，直接取用（无需等待）"
+    return
+}
+
 # ── 判断产物 Release 是否已存在（决定是否需要 bootstrap 发布）──────────────
 $releaseExists = $false
 gh release view $tag --repo $repo --json tagName 2>$null | Out-Null
@@ -114,17 +140,15 @@ $deadline = (Get-Date).AddMinutes($TimeoutMinutes)
 while ((Get-Date) -lt $deadline) {
     Start-Sleep -Seconds 30
 
-    # 分支 head 前进 → 检查新 head 上的 psd1 是否已回填
+    # 每轮都直接查分支上的 psd1 内容，**不以 head 变化为前提**：
+    # 回填可能在脚本启动前就落地（见上方远端快路径的说明），
+    # 也可能是 rebase 后 head 恰好等于起始值的边缘情况。判据只看"是否已回填"。
     $head = Get-BranchHead
-    if ($head -and $head -ne $startSha) {
-        $tmp = Join-Path ([System.IO.Path]::GetTempPath()) "ffmpeg-asset-$head.psd1"
-        gh api "repos/$repo/contents/scripts/ffmpeg-asset.psd1?ref=$head" `
-            --jq '.content' 2>$null | ForEach-Object {
-                [System.IO.File]::WriteAllBytes($tmp, [Convert]::FromBase64String(($_ -join '')))
-            }
-        if ((Test-Path $tmp) -and (Test-ManifestFilled -Path $tmp)) {
+    if ($head) {
+        $tmp = Get-RemoteManifest -Ref $head
+        if ($tmp -and (Test-ManifestFilled -Path $tmp)) {
             Copy-Item $tmp $manifestPath -Force
-            Write-Host "检测到回填提交 $head，清单已更新到本地工作区"
+            Write-Host "分支 $branch ($head) 上的清单已回填，已更新到本地工作区"
             return
         }
     }

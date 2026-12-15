@@ -178,19 +178,31 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # 清单保障：push 场景由 ffmpeg-bootstrap job 完成引导（已并行跑完）；
-      # PR 场景在此只读等待主分支引导。已回填时秒过。
-      # 随后无条件同步分支最新 psd1（回填提交可能晚于本 job 的 checkout）。
+      # 清单保障：push 场景由 ffmpeg-bootstrap job 完成引导（已并行跑完），
+      # 这里只需把分支上的最新 psd1 同步到工作区（本 job 的 checkout 是触发
+      # commit 的快照，回填提交往往晚于它）。PR 场景无写权限，只读等待主分支。
+      #
+      # -AllowBootstrap 必须按事件类型给：硬编码 $false 会让 push 场景走
+      # "PR 只读等待"分支——不触发也不复用任何 run，纯空等（第五轮 CI 实测
+      # 因此在 Ensure FFmpeg manifest 处超时 45 分钟失败）。
       - name: Ensure FFmpeg manifest
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          ./scripts/resolve-ffmpeg.ps1 -AllowBootstrap:$false
+          $allow = ($env:GITHUB_EVENT_NAME -ne 'pull_request')
+          ./scripts/resolve-ffmpeg.ps1 -AllowBootstrap:$allow
+          # resolve 已把已回填清单写入工作区；这里再无条件同步一次分支最新值，
+          # 覆盖"resolve 走快路径返回、随后分支又前进"的窗口。
           $ref = if ($env:GITHUB_EVENT_NAME -eq 'pull_request') { $env:GITHUB_BASE_REF } else { $env:GITHUB_REF_NAME }
-          gh api "repos/$env:GITHUB_REPOSITORY/contents/scripts/ffmpeg-asset.psd1?ref=$ref" --jq '.content' |
-            ForEach-Object { [System.IO.File]::WriteAllBytes("scripts/ffmpeg-asset.psd1", [Convert]::FromBase64String(($_ -join ''))) }
-          Write-Host "已同步 $ref 最新 FFmpeg 清单"
+          $b64 = gh api "repos/$env:GITHUB_REPOSITORY/contents/scripts/ffmpeg-asset.psd1?ref=$ref" --jq '.content'
+          if ($LASTEXITCODE -ne 0 -or -not $b64) { throw "读取 $ref 上的 FFmpeg 清单失败" }
+          [System.IO.File]::WriteAllBytes("scripts/ffmpeg-asset.psd1", [Convert]::FromBase64String(($b64 -join '')))
+          # 同步后必须确认已回填：未回填就放行会让 fetch 下载到未校验的二进制
+          $m = Import-PowerShellDataFile -Path scripts/ffmpeg-asset.psd1
+          $unfilled = @($m.Files | Where-Object { $_.Size -le 0 -or [string]::IsNullOrWhiteSpace($_.Sha256) })
+          if ($unfilled.Count -gt 0) { throw "同步后的 FFmpeg 清单仍未回填（$($unfilled.Count) 项），拒绝继续" }
+          Write-Host "已同步 $ref 最新 FFmpeg 清单（全部已回填）"
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable

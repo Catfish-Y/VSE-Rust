@@ -264,6 +264,17 @@ mkdir -p "$work/build-ffmpeg"
 say "编译（-j$jobs）"
 make -C "$work/build-ffmpeg" -j"$jobs" ffmpeg.exe ffprobe.exe
 "$strip_bin" "$work/build-ffmpeg/ffmpeg.exe" "$work/build-ffmpeg/ffprobe.exe"
+
+# 可复现性：把链接器写进 PE 的墙上时钟归零。
+# 实测（两次独立 CI 构建逐字节 diff）：产物只差 4 个字节、2 处区间——
+# COFF 头 TimeDateStamp 与 debug directory 的 TimeDateStamp。归零后两次
+# 构建的 exe SHA256 完全相同。不做这一步，ffmpeg.yml 的「已回填清单必须
+# 与本次产物逐字节一致」门禁必然误判为"构建不可复现"。
+# 必须在 strip 之后、拷入 $out 之前做：strip 会重写 debug directory。
+say "归一化 PE 时间戳（可复现构建）"
+python3 "$root/scripts/normalize-pe.py" \
+  "$work/build-ffmpeg/ffmpeg.exe" "$work/build-ffmpeg/ffprobe.exe"
+
 cp "$work/build-ffmpeg/ffmpeg.exe" "$work/build-ffmpeg/ffprobe.exe" "$out/"
 
 # ── 5. Linux 侧自检 ────────────────────────────────────────────────────────
@@ -367,7 +378,11 @@ cp "$work/src/bzip2/LICENSE"           "$out/licenses/bzip2-LICENSE"
   echo "        https://zlib.net/fossils/zlib-${ZLIB_VERSION}.tar.gz sha256 ${ZLIB_SHA256}"
   echo "        https://sourceware.org/pub/bzip2/bzip2-${BZIP2_VERSION}.tar.gz sha256 ${BZIP2_SHA256}"
   echo "Recipe: scripts/build-ffmpeg.sh (Catfish-Y/VSE-Rust)"
-  echo "Configure: ${configure_args[*]}"
+  # Configure 行里的绝对路径（$work = 仓库内 build/ffmpeg-cross）随构建环境变化：
+  # CI 是 /home/runner/work/...，本机是各自的工作区路径。写进产物会让
+  # BUILD-INFO.txt 的 SHA256 因环境而异，破坏"同配方逐字节可复现"。
+  # 统一替换为占位符 <BUILD>，保留配方语义又与环境解耦。
+  echo "Configure: ${configure_args[*]//$work/<BUILD>}"
 } > "$out/BUILD-INFO.txt"
 
 # ── 7. 产出校验清单（供 scripts/ffmpeg-asset.psd1 回填）─────────────────────
