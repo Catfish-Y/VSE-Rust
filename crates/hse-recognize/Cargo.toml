@@ -7,8 +7,9 @@ repository.workspace = true
 
 [features]
 default = []
-# DirectML GPU 加速（Windows）。默认关闭：CPU 先行；
-# CI/发布打开此 feature 后 use_dml=true 才实际生效。
+# DirectML GPU 加速（Windows）。本 crate 默认关闭，由上层 hse-cli/hse-api/
+# hse-desktop 的 default features 启用（v0.2.0 起三端默认开启）；
+# 运行时 device=auto 尝试 GPU，不可用自动回退 CPU。
 directml = ["ort/directml"]
 
 [dependencies]

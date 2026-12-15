@@ -14,7 +14,9 @@ name = "hse"
 path = "src/main.rs"
 
 [features]
-default = []
+# v0.2.0：CLI 默认启用 DirectML（与桌面端一致，device=auto 运行时
+# 自动回退 CPU）。如需纯 CPU 构建：--no-default-features。
+default = ["directml"]
 directml = ["hse-recognize/directml"]
 
 [dependencies]

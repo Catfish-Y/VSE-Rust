@@ -175,6 +175,27 @@ jobs:
             Copy-Item $lic.FullName dist/ort/ONNXRUNTIME_LICENSE
           }
 
+      # DirectML 运行库（GPU 加速，MIT）。ORT 1.22 配套 DirectML 1.15.x；
+      # 随包分发保证离线可用（Win10 1903+ 系统自带的版本可能过旧）。
+      - name: Download DirectML runtime (MIT, GPU 加速)
+        shell: pwsh
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          $dmlVer = "1.15.2"
+          $url = "https://www.nuget.org/api/v2/package/Microsoft.AI.DirectML/$dmlVer"
+          Invoke-WebRequest -Uri $url -OutFile dml.zip
+          Expand-Archive dml.zip -DestinationPath dml-tmp
+          $dml = Get-ChildItem -Recurse dml-tmp -Filter DirectML.dll |
+            Where-Object { $_.FullName -match 'x64-win' } | Select-Object -First 1
+          if (-not $dml) { throw "未找到 x64 DirectML.dll" }
+          New-Item -ItemType Directory -Force dist/dml | Out-Null
+          Copy-Item $dml.FullName dist/hse/
+          Copy-Item $dml.FullName dist/dml/
+          $dmlLic = Get-ChildItem -Recurse dml-tmp -Include LICENSE*, *LICENSE* | Select-Object -First 1
+          if (-not $dmlLic) { throw "DirectML 包内未找到 LICENSE（发布合规要求）" }
+          Copy-Item $dmlLic.FullName dist/hse/DIRECTML_LICENSE
+          Copy-Item $dmlLic.FullName dist/dml/DIRECTML_LICENSE
+
       # 复用 smoke job 已下载并校验过的三档模型（同一份字节，避免二次下载与版本漂移）
       - name: Download verified models from smoke job
         uses: actions/download-artifact@v4
@@ -236,8 +257,8 @@ jobs:
           $zip.Dispose()
           $required = @(
             "hse.exe", "hse-server.exe", "hse-desktop.exe",
-            "ffmpeg.exe", "ffprobe.exe", "onnxruntime.dll",
-            "LICENSE", "THIRD_PARTY_NOTICES.md", "ONNXRUNTIME_LICENSE"
+            "ffmpeg.exe", "ffprobe.exe", "onnxruntime.dll", "DirectML.dll",
+            "LICENSE", "THIRD_PARTY_NOTICES.md", "ONNXRUNTIME_LICENSE", "DIRECTML_LICENSE"
           )
           # 三档模型 × (onnx + yml) = 12 项，与 scripts/models.psd1 同源生成，
           # 避免手工清单与实际打包内容脱节。

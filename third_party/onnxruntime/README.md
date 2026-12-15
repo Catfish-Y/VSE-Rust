@@ -25,3 +25,14 @@ third_party/onnxruntime/onnxruntime.dll
 ## 许可
 
 MIT。随包分发时附原始 LICENSE（CI 已处理为 ONNXRUNTIME_LICENSE）。
+
+## GPU 加速（DirectML，可选但推荐）
+
+`device=auto/gpu` 时 ONNX Runtime 经 DirectML EP 调用 GPU，需要 `DirectML.dll`
+与 exe 同目录（或系统 System32 内已有可用版本）：
+
+- NuGet 包：https://www.nuget.org/packages/Microsoft.AI.DirectML/1.15.2
+- 直链：https://www.nuget.org/api/v2/package/Microsoft.AI.DirectML/1.15.2
+  （zip 格式，解压取 `bin/x64-win/DirectML.dll`，约 18MB）
+- CI/Release 已自动下载并随包分发（附 DIRECTML_LICENSE）。
+- 缺失或 GPU 不可用时自动回退 CPU，仅记录告警，不影响运行。

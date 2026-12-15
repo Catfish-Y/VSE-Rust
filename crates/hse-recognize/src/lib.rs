@@ -44,10 +44,11 @@ pub fn build_recognizer(cfg: &RecognitionConfig, log_dir: &Path) -> Result<Engin
             let client = openai::OpenAiClient::new(cfg, sc.endpoint())?;
             Ok(EngineHandle { recognizer: Box::new(client), _sidecar: Some(sc) })
         }
-        "onnx" => Ok(EngineHandle {
-            recognizer: Box::new(onnx::OnnxRecognizer::new(&cfg.onnx)?),
-            _sidecar: None,
-        }),
+        "onnx" => {
+            let mut r = onnx::OnnxRecognizer::new(&cfg.onnx)?;
+            r.set_review_threshold(cfg.review_confidence_threshold);
+            Ok(EngineHandle { recognizer: Box::new(r), _sidecar: None })
+        }
         other => Err(HseError::ConfigInvalid(format!("未知 runtime: {other}"))),
     }
 }

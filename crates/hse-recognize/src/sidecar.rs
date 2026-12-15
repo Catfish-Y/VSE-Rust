@@ -2,7 +2,7 @@
 //! 进程随 Sidecar Drop 终止（kill + wait），不泄漏。
 
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::time::{Duration, Instant};
 
 use hse_core::config::RecognitionConfig;
@@ -90,7 +90,7 @@ impl Drop for Sidecar {
 fn spawn(bin: &str, args: &[String], log_path: &Path) -> Result<Child> {
     let log = std::fs::OpenOptions::new().create(true).append(true).open(log_path)?;
     let log2 = log.try_clone()?;
-    Command::new(bin)
+    hse_core::proc::command_no_window(bin)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::from(log))

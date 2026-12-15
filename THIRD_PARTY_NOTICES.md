@@ -9,6 +9,7 @@
 | GLM-OCR 模型权重 | 识别模型（用户自备） | MIT | 不随包分发 |
 | VideoSubFinder（可选外挂） | 字幕帧检测加速（用户自备） | GPLv2 | 不随包分发；经子进程隔离调用 |
 | ONNX Runtime 1.22.0（onnxruntime.dll，与 ort rc.10 配套） | PP-OCRv6 ONNX 推理（快速档） | MIT | 随包携带 DLL（load-dynamic 运行时加载），附 ONNXRUNTIME_LICENSE |
+| DirectML 1.15.x（DirectML.dll，微软） | ONNX Runtime DirectML EP 的 GPU 推理后端（DirectX 12） | MIT（Microsoft.AI.DirectML） | 随包携带 DLL，附 DIRECTML_LICENSE；device=cpu 时不加载 |
 | PP-OCRv6 tiny/small/medium det+rec ONNX 模型（6 套） | 文本检测 + 识别（快速档，合计约 168MiB） | Apache-2.0（PaddlePaddle 官方，ModelScope 仓库标注 apache-2.0） | 随包携带 models/ 目录（每套 inference.onnx + inference.yml 字典） |
 | ort crate（ONNX Runtime Rust 绑定） | 推理会话管理 | MIT / Apache-2.0 | 静态链接 |
 | Tauri / WebView2 | 桌面壳 | MIT / Apache-2.0；WebView2 为微软组件 | NSIS 安装器内置 evergreen bootstrapper |

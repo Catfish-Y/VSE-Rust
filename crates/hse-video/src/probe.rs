@@ -1,7 +1,6 @@
 //! ffprobe 探测：元数据 + 软字幕轨；ffmpeg 软字幕导出（FR-M0-01/02）。
 
 use std::path::Path;
-use std::process::Command;
 
 use hse_core::contract::{SubtitleStreamInfo, VideoMeta};
 use hse_core::error::{HseError, Result};
@@ -60,7 +59,7 @@ fn parse_rate(s: &str) -> Option<f64> {
 }
 
 pub fn probe_video(video: &Path) -> Result<VideoMeta> {
-    let out = Command::new(ffprobe_bin())
+    let out = hse_core::proc::command_no_window(ffprobe_bin())
         .args(["-v", "error", "-print_format", "json", "-show_streams", "-show_format"])
         .arg(video)
         .output()
@@ -121,7 +120,7 @@ pub fn export_soft_sub(video: &Path, sub_index: usize, out_srt: &Path) -> Result
     if let Some(parent) = out_srt.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let out = Command::new(ffmpeg_bin())
+    let out = hse_core::proc::command_no_window(ffmpeg_bin())
         .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
         .arg(video)
         .args(["-map", &format!("0:s:{sub_index}"), "-c:s", "srt"])

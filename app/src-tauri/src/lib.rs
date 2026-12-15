@@ -96,6 +96,37 @@ async fn probe_video(video: String) -> Result<ProbeResult, String> {
     }).await.map_err(err_str)?
 }
 
+/// GUI 设置（前端设置中心传入；None = 用内置默认值）。
+/// 字段与 hse_core::config 对应，仅暴露对精度/速度有影响的项。
+#[derive(serde::Deserialize, Default, Clone)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SettingsArg {
+    // 识别
+    pub onnx_device: Option<String>,        // auto | gpu | cpu
+    pub onnx_gpu_id: Option<i32>,
+    pub onnx_intra_threads: Option<usize>,
+    pub onnx_rec_batch: Option<usize>,
+    pub onnx_det_short_side: Option<u32>,
+    pub onnx_det_max_pixels: Option<u32>,
+    pub onnx_det_thresh: Option<f32>,
+    pub onnx_det_box_thresh: Option<f64>,
+    pub onnx_retry_low_confidence: Option<bool>,
+    pub review_confidence_threshold: Option<f64>,
+    // 检测
+    pub search_fps: Option<f64>,
+    pub roi_padding: Option<u32>,
+    pub min_band_height: Option<u32>,
+    // 条带
+    pub strip_fps: Option<f64>,
+    pub phash_threshold: Option<u32>,
+    pub ssim_threshold: Option<f64>,
+    pub max_ocr_image_width: Option<u32>,
+    // 后处理
+    pub merge_similarity: Option<f64>,
+    pub min_gap_s: Option<f64>,
+    pub normalize_punctuation: Option<bool>,
+}
+
 /// 启动提取任务；进度经 "task-progress" 事件推送（每 0.8s 轮询 manifest）。
 #[tauri::command]
 async fn start_extract(
@@ -110,6 +141,7 @@ async fn start_extract(
     mmproj_path: Option<String>,
     onnx_model_dir: Option<String>,
     onnx_tier: Option<String>,
+    settings: Option<SettingsArg>,
 ) -> Result<String, String> {
     // 先构建并校验配置，失败不占用并发额度
     let task_id = uuid::Uuid::new_v4().to_string();
@@ -126,6 +158,29 @@ async fn start_extract(
     if let Some(t) = onnx_tier {
         cfg.recognition.onnx.det_tier = t.clone();
         cfg.recognition.onnx.rec_tier = t;
+    }
+    if let Some(s) = settings {
+        let o = &mut cfg.recognition.onnx;
+        if let Some(v) = s.onnx_device { o.device = v; }
+        if let Some(v) = s.onnx_gpu_id { o.gpu_id = v; }
+        if let Some(v) = s.onnx_intra_threads { o.intra_threads = v; }
+        if let Some(v) = s.onnx_rec_batch { o.rec_batch = v; }
+        if let Some(v) = s.onnx_det_short_side { o.det_short_side = v; }
+        if let Some(v) = s.onnx_det_max_pixels { o.det_max_pixels = v; }
+        if let Some(v) = s.onnx_det_thresh { o.det_thresh = Some(v); }
+        if let Some(v) = s.onnx_det_box_thresh { o.det_box_thresh = Some(v); }
+        if let Some(v) = s.onnx_retry_low_confidence { o.retry_low_confidence = v; }
+        if let Some(v) = s.review_confidence_threshold { cfg.recognition.review_confidence_threshold = v; }
+        if let Some(v) = s.search_fps { cfg.detection.search_fps = v; }
+        if let Some(v) = s.roi_padding { cfg.detection.roi_padding = v; }
+        if let Some(v) = s.min_band_height { cfg.detection.min_band_height = v; }
+        if let Some(v) = s.strip_fps { cfg.strip.fps = v; }
+        if let Some(v) = s.phash_threshold { cfg.strip.phash_threshold = v; }
+        if let Some(v) = s.ssim_threshold { cfg.strip.ssim_threshold = v; }
+        if let Some(v) = s.max_ocr_image_width { cfg.strip.max_ocr_image_width = v; }
+        if let Some(v) = s.merge_similarity { cfg.post.merge_similarity = v; }
+        if let Some(v) = s.min_gap_s { cfg.post.min_gap_s = v; }
+        if let Some(v) = s.normalize_punctuation { cfg.post.normalize_punctuation = v; }
     }
     cfg.validate().map_err(err_str)?;
 
@@ -198,6 +253,48 @@ async fn start_extract(
     Ok(task_id)
 }
 
+/// 按时间抽取彩色预览帧（JPEG base64）。GUI 预览播放器的降级路径：
+/// WebView2 无法直接播放该容器/编码时，用 ffmpeg 抽帧轮播。
+#[tauri::command]
+async fn video_frame(video: String, t: f64, width: Option<u32>) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let path = PathBuf::from(&video);
+        let w = width.unwrap_or(960).clamp(320, 1920);
+        let img = hse_video::decode::seek_rgb_frame(&path, t.max(0.0), w).map_err(err_str)?;
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 82)
+            .encode_image(&img)
+            .map_err(err_str)?;
+        Ok(base64::engine::general_purpose::STANDARD.encode(jpeg))
+    }).await.map_err(err_str)?
+}
+
+/// 内置默认设置（前端“恢复默认”与设置说明的数据源，与 Rust 端同源）。
+#[tauri::command]
+fn default_settings() -> serde_json::Value {
+    let cfg = Config::template("", "");
+    serde_json::json!({
+        "onnxDevice": cfg.recognition.onnx.device,
+        "onnxGpuId": cfg.recognition.onnx.gpu_id,
+        "onnxIntraThreads": cfg.recognition.onnx.intra_threads,
+        "onnxRecBatch": cfg.recognition.onnx.rec_batch,
+        "onnxDetShortSide": cfg.recognition.onnx.det_short_side,
+        "onnxDetMaxPixels": cfg.recognition.onnx.det_max_pixels,
+        "onnxRetryLowConfidence": cfg.recognition.onnx.retry_low_confidence,
+        "reviewConfidenceThreshold": cfg.recognition.review_confidence_threshold,
+        "searchFps": cfg.detection.search_fps,
+        "roiPadding": cfg.detection.roi_padding,
+        "minBandHeight": cfg.detection.min_band_height,
+        "stripFps": cfg.strip.fps,
+        "phashThreshold": cfg.strip.phash_threshold,
+        "ssimThreshold": cfg.strip.ssim_threshold,
+        "maxOcrImageWidth": cfg.strip.max_ocr_image_width,
+        "mergeSimilarity": cfg.post.merge_similarity,
+        "minGapS": cfg.post.min_gap_s,
+        "normalizePunctuation": cfg.post.normalize_punctuation,
+    })
+}
+
 #[tauri::command]
 async fn task_status(state: State<'_, TaskState>, task_id: String) -> Result<serde_json::Value, String> {
     let workdir = state.tasks.lock().map_err(err_str)?.get(&task_id).cloned()
@@ -223,7 +320,7 @@ async fn open_output_dir(state: State<'_, TaskState>, task_id: String) -> Result
     let workdir = state.tasks.lock().map_err(err_str)?.get(&task_id).cloned()
         .ok_or_else(|| format!("任务不存在: {task_id}"))?;
     let out = workdir.join("output");
-    std::process::Command::new("explorer").arg(&out).spawn().map_err(err_str)?;
+    hse_core::proc::command_no_window("explorer").arg(&out).spawn().map_err(err_str)?;
     Ok(())
 }
 
@@ -234,7 +331,8 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .manage(TaskState::default())
         .invoke_handler(tauri::generate_handler![
-            probe_video, start_extract, task_status, read_output, open_output_dir
+            probe_video, start_extract, task_status, read_output, open_output_dir,
+            video_frame, default_settings
         ])
         .run(tauri::generate_context!())
         .expect("Tauri 启动失败");

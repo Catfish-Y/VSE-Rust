@@ -118,17 +118,27 @@ pub struct StripConfig {
     pub cells_per_row: u32,
     #[serde(default = "s_max_width")]
     pub max_ocr_image_width: u32,
+    /// 每条条带保留的代表帧上限。runtime=onnx 时流水线强制为 1：
+    /// det+rec 逐条带识别下，多帧拼进同一张条带会把不同帧的文字
+    /// 混进同一条字幕（识别错误的常见来源）；VLM 网格档可保留多帧。
+    #[serde(default = "s_max_frames")]
+    pub max_frames_per_strip: u32,
 }
 
 fn s_fps() -> f64 { 2.0 }
 fn s_phash() -> u32 { 10 }
 fn s_ssim() -> f64 { 0.88 }
 fn s_cells() -> u32 { 6 }
-fn s_max_width() -> u32 { 720 }
+fn s_max_width() -> u32 { 960 }
+fn s_max_frames() -> u32 { 1 }
 
 impl Default for StripConfig {
     fn default() -> Self {
-        Self { fps: s_fps(), phash_threshold: s_phash(), ssim_threshold: s_ssim(), cells_per_row: s_cells(), max_ocr_image_width: s_max_width() }
+        Self {
+            fps: s_fps(), phash_threshold: s_phash(), ssim_threshold: s_ssim(),
+            cells_per_row: s_cells(), max_ocr_image_width: s_max_width(),
+            max_frames_per_strip: s_max_frames(),
+        }
     }
 }
 
@@ -215,15 +225,72 @@ pub struct OnnxConfig {
     /// 不可用时自动回退 CPU，仅告警不失败）
     #[serde(default)]
     pub use_dml: bool,
+    /// 推理设备："auto"（有 GPU 用 GPU，失败回退 CPU）| "gpu" | "cpu"。
+    /// 显式设置时优先于 use_dml（后者保留向后兼容）。
+    #[serde(default = "o_device")]
+    pub device: String,
+    /// DirectML 设备序号（DXGI 适配器枚举序，0 = 默认适配器）。
+    /// 多显卡机器可指定独显；序号无效时回退默认设备并告警。
+    #[serde(default)]
+    pub gpu_id: i32,
+    /// CPU 推理线程数（intra-op）。0 = 自动（逻辑核数的一半，2~8）。
+    /// GPU 模式下该值只影响少量 CPU 回退算子。
+    #[serde(default)]
+    pub intra_threads: usize,
+    /// det 输入短边目标（像素）。字幕条带很矮，直接按模型默认策略
+    /// 会把 720x60 放大到 7000+ 宽（数百万像素，CPU 上极慢）。
+    /// 引擎按此短边等比放大（只放大不缩小），文字高度 ≈48px 时识别最佳。
+    /// 0 = 沿用模型 inference.yml 的默认策略。
+    #[serde(default = "o_det_short")]
+    pub det_short_side: u32,
+    /// det 输入总像素上限（防止极端条带放大爆内存/显存）。
+    #[serde(default = "o_det_max_px")]
+    pub det_max_pixels: u32,
+    /// DB 二值化阈值覆盖（0~1）。None = 用模型 inference.yml 自带值。
+    /// 调低 → 召回更多淡色/描边字幕但噪声框变多；调高相反。
+    #[serde(default)]
+    pub det_thresh: Option<f32>,
+    /// DB 框得分阈值覆盖（0~1）。None = 用模型自带值。
+    /// 调低 → 保留更多低置信文本框（可能引入误检）。
+    #[serde(default)]
+    pub det_box_thresh: Option<f64>,
+    /// 低置信度重识别：整条置信度低于 review_confidence_threshold 时，
+    /// 用更宽松的 det 阈值 + 更大输入再识别一次，取置信度更高的结果。
+    /// 只对低置信条带生效，速度开销可控。
+    #[serde(default = "o_true")]
+    pub retry_low_confidence: bool,
 }
 
 fn o_tier() -> String { "small".into() }
 fn o_batch() -> usize { 8 }
+fn o_device() -> String { "auto".into() }
+fn o_det_short() -> u32 { 48 }
+fn o_det_max_px() -> u32 { 1_500_000 }
+fn o_true() -> bool { true }
 
 impl Default for OnnxConfig {
     fn default() -> Self {
-        Self { model_dir: None, det_tier: o_tier(), rec_tier: o_tier(), rec_batch: o_batch(), use_dml: false }
+        Self {
+            model_dir: None, det_tier: o_tier(), rec_tier: o_tier(), rec_batch: o_batch(),
+            use_dml: false, device: o_device(), gpu_id: 0, intra_threads: 0,
+            det_short_side: o_det_short(), det_max_pixels: o_det_max_px(),
+            det_thresh: None, det_box_thresh: None, retry_low_confidence: true,
+        }
     }
+}
+
+impl OnnxConfig {
+    /// 是否请求 GPU：device 显式指定优先，未识别值按 auto 处理。
+    pub fn wants_gpu(&self) -> bool {
+        match self.device.as_str() {
+            "cpu" => false,
+            "gpu" => true,
+            _ => true, // auto：尝试 GPU，失败回退 CPU
+        }
+    }
+
+    /// device 是否允许失败回退 CPU（"gpu" 硬指定时同样回退，仅日志级别不同）。
+    pub fn device_is_auto(&self) -> bool { self.device == "auto" }
 }
 
 fn r_model() -> String { "glm-ocr".into() }
@@ -328,6 +395,9 @@ impl Config {
         if self.strip.cells_per_row == 0 {
             return Err(bad("strip.cells_per_row 必须 > 0"));
         }
+        if self.strip.max_frames_per_strip == 0 {
+            return Err(bad("strip.max_frames_per_strip 必须 > 0"));
+        }
         if self.grid.target_size < 64 {
             return Err(bad("grid.target_size 必须 ≥ 64"));
         }
@@ -372,6 +442,28 @@ impl Config {
                 }
                 if o.rec_batch == 0 {
                     return Err(bad("recognition.onnx.rec_batch 必须 > 0"));
+                }
+                if !matches!(o.device.as_str(), "auto" | "gpu" | "cpu") {
+                    return Err(bad(&format!("recognition.onnx.device 必须是 auto/gpu/cpu: {}", o.device)));
+                }
+                if o.gpu_id < 0 {
+                    return Err(bad("recognition.onnx.gpu_id 必须 ≥ 0"));
+                }
+                if o.det_short_side > 4096 {
+                    return Err(bad("recognition.onnx.det_short_side 应在 [0, 4096]"));
+                }
+                if o.det_max_pixels < 10_000 {
+                    return Err(bad("recognition.onnx.det_max_pixels 必须 ≥ 10000"));
+                }
+                if let Some(t) = o.det_thresh {
+                    if !(0.0..=1.0).contains(&t) {
+                        return Err(bad("recognition.onnx.det_thresh 应在 [0, 1]"));
+                    }
+                }
+                if let Some(t) = o.det_box_thresh {
+                    if !(0.0..=1.0).contains(&t) {
+                        return Err(bad("recognition.onnx.det_box_thresh 应在 [0, 1]"));
+                    }
                 }
                 if let Some(d) = &o.model_dir {
                     if !d.trim().is_empty() && !std::path::Path::new(d).is_dir() {
@@ -470,6 +562,15 @@ mod tests {
         // 默认值与序列化往返
         let d = OnnxConfig::default();
         assert_eq!((d.det_tier.as_str(), d.rec_tier.as_str(), d.rec_batch, d.use_dml), ("small", "small", 8, false));
+        assert_eq!((d.device.as_str(), d.gpu_id, d.det_short_side, d.det_max_pixels), ("auto", 0, 48, 1_500_000));
+        assert!(d.wants_gpu() && d.retry_low_confidence);
+        // device 非法 → E1003
+        cfg.recognition.onnx.device = "cuda".into();
+        assert!(matches!(cfg.validate().unwrap_err(), HseError::ConfigInvalid(_)));
+        cfg.recognition.onnx.device = "cpu".into();
+        assert!(!cfg.recognition.onnx.wants_gpu());
+        assert!(cfg.validate().is_ok());
+        cfg.recognition.onnx.device = "auto".into();
         let s = serde_json::to_string(&cfg).unwrap();
         let back: Config = serde_json::from_str(&s).unwrap();
         assert_eq!(back.recognition.onnx.rec_tier, "small");

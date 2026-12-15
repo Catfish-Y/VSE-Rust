@@ -75,6 +75,12 @@ pub struct Manifest {
     /// 续跑时不一致则重置 M3–M6，避免复用错误模式的缓存。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config_hash: Option<String>,
+    /// 检测参数指纹（ROI / search_fps 等），失配重置 M1–M6。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detect_hash: Option<String>,
+    /// 条带参数指纹（去重阈值 / 代表帧数等），失配重置 M2–M6。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strip_hash: Option<String>,
     #[serde(skip)]
     path: PathBuf,
     #[serde(skip)]
@@ -101,6 +107,8 @@ impl Manifest {
                 stages,
                 warnings: Vec::new(),
                 config_hash: None,
+                detect_hash: None,
+                strip_hash: None,
                 path: path.to_path_buf(),
                 stage_start: BTreeMap::new(),
             }
@@ -183,31 +191,42 @@ impl Manifest {
         self.save()
     }
 
-    /// 校验配置指纹：首次记录；不一致时重置 M3–M6 为 pending 并更新指纹。
+    /// 校验配置指纹：首次记录；不一致时按影响范围重置阶段并更新指纹。
+    /// - hash（识别/网格/后处理）失配 → 重置 M3–M6
+    /// - detect_hash（检测参数）失配 → 重置 M1–M6
+    /// - strip_hash（条带参数）失配 → 重置 M2–M6
     /// 返回是否发生了重置。
-    pub fn check_config_hash(&mut self, hash: &str) -> Result<bool> {
-        match &self.config_hash {
-            Some(h) if h == hash => Ok(false),
-            Some(_) => {
-                for s in [Stage::M3, Stage::M4, Stage::M5, Stage::M6] {
-                    let st = self.stages.entry(s.as_str().to_string()).or_default();
-                    st.status = StageStatus::Pending;
-                    st.progress = None;
-                    st.output = None;
-                    st.error = None;
-                    st.elapsed_ms = None;
-                }
-                self.config_hash = Some(hash.to_string());
-                self.status = "pending".into();
-                self.save()?;
-                Ok(true)
+    pub fn check_config_hash(&mut self, hash: &str, detect_hash: &str, strip_hash: &str) -> Result<bool> {
+        let mut reset_from: Option<usize> = None; // 0=M0 .. 6=M6
+        let mut consider = |old: &Option<String>, new: &str, from: usize| {
+            match old {
+                Some(h) if h == new => {}
+                Some(_) => reset_from = Some(reset_from.map(|r| r.min(from)).unwrap_or(from)),
+                None => {}
             }
-            None => {
-                self.config_hash = Some(hash.to_string());
-                self.save()?;
-                Ok(false)
+        };
+        consider(&self.config_hash, hash, 3);
+        consider(&self.detect_hash, detect_hash, 1);
+        consider(&self.strip_hash, strip_hash, 2);
+
+        let changed = reset_from.is_some()
+            || self.config_hash.is_none() || self.detect_hash.is_none() || self.strip_hash.is_none();
+        if let Some(from) = reset_from {
+            for s in Stage::ALL.iter().skip(from) {
+                let st = self.stages.entry(s.as_str().to_string()).or_default();
+                st.status = StageStatus::Pending;
+                st.progress = None;
+                st.output = None;
+                st.error = None;
+                st.elapsed_ms = None;
             }
+            self.status = "pending".into();
         }
+        self.config_hash = Some(hash.to_string());
+        self.detect_hash = Some(detect_hash.to_string());
+        self.strip_hash = Some(strip_hash.to_string());
+        if changed { self.save()?; }
+        Ok(reset_from.is_some())
     }
 
     pub fn warn(&mut self, msg: impl Into<String>) -> Result<()> {
@@ -230,16 +249,31 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("manifest.json");
         let mut m = Manifest::load_or_create(&p, "t1", "a.mp4").unwrap();
-        assert!(!m.check_config_hash("grid=on;rt=openai").unwrap()); // 首次记录
+        assert!(!m.check_config_hash("grid=on;rt=openai", "d1", "s1").unwrap()); // 首次记录
+        m.start(Stage::M1).unwrap();
+        m.finish(Stage::M1, "detection/frames.json").unwrap();
+        m.start(Stage::M2).unwrap();
+        m.finish(Stage::M2, "strips/strips.json").unwrap();
         m.start(Stage::M3).unwrap();
         m.finish(Stage::M3, "grids/grids.json").unwrap();
         m.start(Stage::M4).unwrap();
         m.finish(Stage::M4, "recognition/results.json").unwrap();
-        assert!(!m.check_config_hash("grid=on;rt=openai").unwrap()); // 一致不动
-        assert!(m.check_config_hash("grid=off;rt=onnx").unwrap()); // 失配重置
+        assert!(!m.check_config_hash("grid=on;rt=openai", "d1", "s1").unwrap()); // 一致不动
+        assert!(m.check_config_hash("grid=off;rt=onnx", "d1", "s1").unwrap()); // 识别失配重置 M3+
         assert_eq!(m.status_of(Stage::M3), StageStatus::Pending);
         assert_eq!(m.status_of(Stage::M4), StageStatus::Pending);
-        assert!(!m.check_config_hash("grid=off;rt=onnx").unwrap());
+        assert_eq!(m.status_of(Stage::M1), StageStatus::Done); // M1/M2 不受影响
+        assert_eq!(m.status_of(Stage::M2), StageStatus::Done);
+        assert!(!m.check_config_hash("grid=off;rt=onnx", "d1", "s1").unwrap());
+        // 条带参数失配 → 重置 M2+，M1 保留
+        m.start(Stage::M2).unwrap();
+        m.finish(Stage::M2, "strips/strips.json").unwrap();
+        assert!(m.check_config_hash("grid=off;rt=onnx", "d1", "s2").unwrap());
+        assert_eq!(m.status_of(Stage::M2), StageStatus::Pending);
+        assert_eq!(m.status_of(Stage::M1), StageStatus::Done);
+        // 检测参数失配 → 重置 M1+
+        assert!(m.check_config_hash("grid=off;rt=onnx", "d2", "s2").unwrap());
+        assert_eq!(m.status_of(Stage::M1), StageStatus::Pending);
         std::fs::remove_dir_all(&dir).ok();
     }
 

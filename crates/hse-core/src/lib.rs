@@ -6,6 +6,7 @@ pub mod contract;
 pub mod error;
 pub mod logging;
 pub mod manifest;
+pub mod proc;
 pub mod timeutil;
 pub mod workdir;
 

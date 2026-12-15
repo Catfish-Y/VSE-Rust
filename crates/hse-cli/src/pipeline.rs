@@ -13,9 +13,17 @@ pub fn run(cfg: &Config, wd: &WorkDir) -> Result<String> {
     // runtime=onnx：OCR 逐条带识别，强制关闭网格拼图（已确认决策）。
     // 网格拼图对 VLM 有收益，对 det+rec OCR 无收益且切分引入误差。
     let mut cfg = cfg.clone();
-    if cfg.recognition.runtime == "onnx" && cfg.grid.enabled {
-        tracing::info!("runtime=onnx：自动切换为逐条带模式（grid.enabled=false）");
-        cfg.grid.enabled = false;
+    if cfg.recognition.runtime == "onnx" {
+        if cfg.grid.enabled {
+            tracing::info!("runtime=onnx：自动切换为逐条带模式（grid.enabled=false）");
+            cfg.grid.enabled = false;
+        }
+        // det+rec 逐条带识别：多帧拼进一条条带会把不同帧文字混入同一条字幕，
+        // 强制单代表帧（时间轴仍覆盖整句区间）。
+        if cfg.strip.max_frames_per_strip != 1 {
+            tracing::info!("runtime=onnx：条带代表帧强制为 1（防多帧文字混杂）");
+            cfg.strip.max_frames_per_strip = 1;
+        }
     }
     let cfg = &cfg;
 
@@ -23,14 +31,32 @@ pub fn run(cfg: &Config, wd: &WorkDir) -> Result<String> {
     let task_id = format!("hse-{}", timeutil::now_iso8601().replace([':', '-'], "").replace('T', "-").replace('Z', ""));
     let mut mf = Manifest::load_or_create(&wd.manifest(), &task_id, &cfg.video)?;
 
-    // 配置指纹：影响 M3+ 产物的关键项变化时重置 M3–M6 缓存
+    // 配置指纹：检测/条带参数影响 M1+，识别/网格/后处理参数影响 M3+。
+    // v0.2.0 扩展覆盖精度相关参数，防止改参数后续跑复用旧缓存。
+    let det_hash = format!(
+        "roi={:?};sfps={};pad={};minh={};pw={}",
+        cfg.detection.roi, cfg.detection.search_fps, cfg.detection.roi_padding,
+        cfg.detection.min_band_height, cfg.detection.probe_frame_width,
+    );
+    let strip_hash = format!(
+        "sfps={};ph={};ssim={};cells={};mw={};mf={}",
+        cfg.strip.fps, cfg.strip.phash_threshold, cfg.strip.ssim_threshold,
+        cfg.strip.cells_per_row, cfg.strip.max_ocr_image_width, cfg.strip.max_frames_per_strip,
+    );
     let hash = format!(
-        "grid={};rt={};rows={};cols={};size={}",
+        "{det_hash}|{strip_hash}|grid={};rt={};rows={};cols={};size={};tier={}/{};dev={}/{};thr={};batch={};ds={};dpx={};dt={:?};dbt={:?};retry={};msim={};gap={};norm={}",
         cfg.grid.enabled, cfg.recognition.runtime,
         cfg.grid.max_rows, cfg.grid.max_cols, cfg.grid.target_size,
+        cfg.recognition.onnx.det_tier, cfg.recognition.onnx.rec_tier,
+        cfg.recognition.onnx.device, cfg.recognition.onnx.gpu_id,
+        cfg.recognition.onnx.intra_threads, cfg.recognition.onnx.rec_batch,
+        cfg.recognition.onnx.det_short_side, cfg.recognition.onnx.det_max_pixels,
+        cfg.recognition.onnx.det_thresh, cfg.recognition.onnx.det_box_thresh,
+        cfg.recognition.onnx.retry_low_confidence,
+        cfg.post.merge_similarity, cfg.post.min_gap_s, cfg.post.normalize_punctuation,
     );
-    if mf.check_config_hash(&hash)? {
-        mf.warn("识别/网格配置变化，已重置 M3–M6 缓存重新执行")?;
+    if mf.check_config_hash(&hash, &det_hash, &strip_hash)? {
+        mf.warn("配置变化，已重置受影响阶段的缓存重新执行")?;
     }
 
     // ---- M0 预检 ----
@@ -232,7 +258,7 @@ fn run_vsf(video: &Path, roi: Roi, cfg: &Config, wd: &WorkDir, vsf: &str) -> Res
     std::fs::create_dir_all(&out_dir)?;
     // /s 参数格式: top bottom left right（像素，VSF 约定）
     let area = format!("{} {} {} {}", roi.y, roi.bottom(), roi.x, roi.right());
-    let output = std::process::Command::new(vsf)
+    let output = hse_core::proc::command_no_window(vsf)
         .args(["/c", "/r", "/ccti"])
         .arg("/i").arg(video)
         .arg("/s").arg(&area)

@@ -9,7 +9,10 @@
 //!   加载 onnxruntime.dll（随包分发），CI 无需下载 import lib。
 //!   若需静态链接（发布包免 DLL），构建时设 ORT_LIB_LOCATION 并改
 //!   workspace 依赖去掉 load-dynamic feature 即可，代码无需改动。
-//! - EP 策略：CPU 先行；`directml` feature 打开后优先 DML、失败回退 CPU。
+//! - EP 策略：`directml` feature 打开后默认尝试 DML GPU（device=auto），
+//!   失败回退 CPU；device=cpu 强制 CPU，gpu_id 可指定 DXGI 适配器序号。
+//! - det 尺寸策略：字幕条带按短边放大（默认 48px，匹配 rec 训练尺度），
+//!   避免模型默认策略把细长条带放大到数百万像素（CPU 慢两个数量级）。
 //!
 //! 接入形态（已确认决策）：runtime=onnx 时流水线强制逐条带（1x1）模式，
 //! 本引擎对每条条带独立 det+rec，多行文本按阅读顺序（上→下、左→右）拼接。
@@ -203,20 +206,43 @@ pub fn det_resize_dims(src_w: u32, src_h: u32) -> (u32, u32) {
     det_resize_dims_with(src_w, src_h, Some(960))
 }
 
-/// det 输入像素上限：字幕条带极细长（如 720x60），在 `resize_long=None`
+/// det 输入像素上限缺省值：字幕条带极细长（如 720x60），在 `resize_long=None`
 /// 分支会被放大到 8832x736（≈650 万像素），推理耗时与内存不可接受。
 /// 超限时按面积等比回缩，并对齐到该分支的倍数要求。
-const DET_MAX_PIXELS: usize = 4_200_000;
+/// 实际生效值可由 OnnxConfig.det_max_pixels 覆盖。
+pub const DET_MAX_PIXELS: usize = 1_500_000;
 
-/// 带上限保护的 det 缩放尺寸（引擎实际使用）。
+/// 带上限保护的 det 缩放尺寸（模型默认策略分支）。
 pub fn det_resize_dims_capped(src_w: u32, src_h: u32, resize_long: Option<u32>) -> (u32, u32) {
+    det_resize_dims_capped_px(src_w, src_h, resize_long, DET_MAX_PIXELS)
+}
+
+/// 同 det_resize_dims_capped，像素上限可配。
+pub fn det_resize_dims_capped_px(src_w: u32, src_h: u32, resize_long: Option<u32>, max_pixels: usize) -> (u32, u32) {
     let (w, h) = det_resize_dims_with(src_w, src_h, resize_long);
+    cap_dims(w, h, max_pixels, if resize_long.is_some() { 128 } else { 32 })
+}
+
+/// 字幕条带专用 det 尺寸策略（v0.2.0 默认路径）：
+/// 按短边（条带高度）等比放大到 short_side（只放大不缩小），宽高取 32 倍数。
+/// 960x80 → 短边 48 时不放大（80≥48）→ 960x96，仅 9.2 万像素；
+/// 对比模型默认策略的数百万像素快约两个数量级，
+/// 且文字高度与 rec 的 48px 训练尺度匹配，精度不降反升。
+pub fn det_resize_strip(src_w: u32, src_h: u32, short_side: u32, max_pixels: usize) -> (u32, u32) {
+    let (w, h) = (src_w.max(1), src_h.max(1));
+    let short = w.min(h) as f64;
+    let ratio = if short_side > 0 && short < short_side as f64 { short_side as f64 / short } else { 1.0 };
+    let near32 = |v: f64| (((v / 32.0).round() as u32) * 32).max(32);
+    cap_dims(near32(w as f64 * ratio), near32(h as f64 * ratio), max_pixels, 32)
+}
+
+fn cap_dims(w: u32, h: u32, max_pixels: usize, align: u32) -> (u32, u32) {
     let px = (w as usize) * (h as usize);
-    if px <= DET_MAX_PIXELS {
+    let max_pixels = max_pixels.max(10_000);
+    if px <= max_pixels {
         return (w, h);
     }
-    let scale = (DET_MAX_PIXELS as f64 / px as f64).sqrt();
-    let align = if resize_long.is_some() { 128 } else { 32 };
+    let scale = (max_pixels as f64 / px as f64).sqrt();
     let shrink = |v: u32| {
         let x = ((v as f64 * scale) / align as f64).floor() as u32;
         (x.max(1)) * align
@@ -346,36 +372,53 @@ pub fn rec_target_width(crop_w: usize, crop_h: usize) -> usize {
 use ort::session::Session;
 use ort::value::Value;
 
-/// 创建推理会话：CPU 先行；directml feature 下优先 DML，失败回退 CPU。
-fn create_session(model_path: &Path, use_dml: bool) -> Result<Session> {
+/// CPU intra-op 线程数：显式配置优先；0 = 自动（逻辑核数一半，2~8）。
+fn resolve_threads(n: usize) -> usize {
+    if n > 0 { return n.min(64); }
+    let cpus = std::thread::available_parallelism().map(|c| c.get()).unwrap_or(4);
+    (cpus / 2).clamp(2, 8)
+}
+
+/// 创建推理会话。GPU（DirectML）优先（device=auto/gpu 且构建启用 directml），
+/// 失败回退 CPU；device=cpu 或 feature 未启用时直接 CPU。
+/// 返回 (会话, 实际是否走 GPU)。
+fn create_session(model_path: &Path, cfg: &OnnxConfig) -> Result<(Session, bool)> {
+    let threads = resolve_threads(cfg.intra_threads);
     let builder = || -> std::result::Result<ort::session::builder::SessionBuilder, ort::Error> {
         let b = Session::builder()?
             .with_optimization_level(ort::session::builder::GraphOptimizationLevel::Level3)?
-            .with_intra_threads(4)?;
+            .with_intra_threads(threads)?;
         Ok(b)
     };
+    let want_gpu = cfg.wants_gpu() || cfg.use_dml;
 
     #[cfg(feature = "directml")]
-    if use_dml {
-        match builder().and_then(|b| b.with_execution_providers([
-            ort::execution_providers::DirectMLExecutionProvider::default().build(),
-        ])) {
+    if want_gpu {
+        let dml = ort::execution_providers::DirectMLExecutionProvider::default()
+            .with_device_id(cfg.gpu_id.max(0));
+        match builder().and_then(|b| b.with_execution_providers([dml.build()])) {
             Ok(b) => match b.commit_from_file(model_path) {
-                Ok(s) => return Ok(s),
-                Err(e) => tracing::warn!(error = %e, "DML 会话创建失败，回退 CPU"),
+                Ok(s) => {
+                    tracing::info!(gpu_id = cfg.gpu_id, "DirectML GPU 会话已建立");
+                    return Ok((s, true));
+                }
+                Err(e) => tracing::warn!(error = %e, gpu_id = cfg.gpu_id, "DML 会话创建失败，回退 CPU"),
             },
             Err(e) => tracing::warn!(error = %e, "DML EP 注册失败，回退 CPU"),
         }
     }
     #[cfg(not(feature = "directml"))]
-    let _ = use_dml;
+    if want_gpu && !cfg.device_is_auto() {
+        tracing::warn!("当前构建未启用 directml feature，device=gpu 请求被忽略，使用 CPU");
+    }
 
-    builder()
+    let s = builder()
         .and_then(|b| b.commit_from_file(model_path))
         .map_err(|e| HseError::EngineNotReady(format!(
             "ONNX 会话创建失败 {}: {e}（请确认 onnxruntime.dll 与 exe 同目录，或设置 HSE_ORT_DYLIB_PATH）",
             model_path.display()
-        )))
+        )))?;
+    Ok((s, false))
 }
 
 /// PP-OCRv6 ONNX 识别器：det + rec 双会话常驻。
@@ -384,8 +427,16 @@ pub struct OnnxRecognizer {
     rec: Session,
     char_list: Vec<String>,
     rec_batch: usize,
-    /// det 前后处理参数（按档位从 inference.yml 读取，各档不同）
+    /// det 前后处理参数（按档位从 inference.yml 读取，各档不同；可被配置覆盖）
     det_params: DetParams,
+    /// det 尺寸策略：短边目标（0 = 模型默认策略）与像素上限
+    det_short_side: u32,
+    det_max_pixels: usize,
+    /// 低置信度重识别开关与触发阈值
+    retry_low_conf: bool,
+    review_threshold: f64,
+    /// 实际执行设备（日志/诊断用）
+    pub using_gpu: bool,
 }
 
 impl OnnxRecognizer {
@@ -423,23 +474,53 @@ impl OnnxRecognizer {
         }
 
         let char_list = dict::load_char_list(&rec_dir)?;
-        let det_params = DetParams::load(&det_dir);
-        let det = create_session(&det_path, cfg.use_dml)?;
-        let rec = create_session(&rec_path, cfg.use_dml)?;
+        let mut det_params = DetParams::load(&det_dir);
+        // 用户覆盖 det 阈值（GUI 高级设置）
+        if let Some(t) = cfg.det_thresh { det_params.thresh = t; }
+        if let Some(t) = cfg.det_box_thresh { det_params.box_thresh = t; }
+        let (det, det_gpu) = create_session(&det_path, cfg)?;
+        let (rec, rec_gpu) = create_session(&rec_path, cfg)?;
+        let using_gpu = det_gpu && rec_gpu;
 
         // 字典长度与 rec 输出类别数一致性校验在首次推理时进行
         //（recognize_crops 内比对输出末维；动态 shape 下会话期无法预知）
 
         tracing::info!(
             det = %cfg.det_tier, rec = %cfg.rec_tier,
-            chars = char_list.len(), "ONNX PP-OCRv6 引擎就绪"
+            chars = char_list.len(), device = if using_gpu { "DirectML GPU" } else { "CPU" },
+            "ONNX PP-OCRv6 引擎就绪"
         );
-        Ok(Self { det, rec, char_list, rec_batch: cfg.rec_batch.max(1), det_params })
+        Ok(Self {
+            det, rec, char_list, rec_batch: cfg.rec_batch.max(1), det_params,
+            det_short_side: cfg.det_short_side, det_max_pixels: cfg.det_max_pixels.max(10_000) as usize,
+            retry_low_conf: cfg.retry_low_confidence, review_threshold: 0.7,
+            using_gpu,
+        })
+    }
+
+    /// 由流水线注入低置信度判定阈值（与 review_confidence_threshold 同源）。
+    pub fn set_review_threshold(&mut self, t: f64) { self.review_threshold = t.clamp(0.0, 1.0); }
+
+    /// det 尺寸：字幕条带短边策略优先，0 时退回模型默认策略。
+    fn det_dims(&self, w: usize, h: usize) -> (u32, u32) {
+        if self.det_short_side > 0 {
+            det_resize_strip(w as u32, h as u32, self.det_short_side, self.det_max_pixels)
+        } else {
+            det_resize_dims_capped_px(w as u32, h as u32, self.det_params.resize_long, self.det_max_pixels)
+        }
     }
 
     /// det：灰度条带 → 文本框（源图坐标，阅读顺序）。
-    fn detect(&mut self, gray: &[u8], w: usize, h: usize) -> Result<Vec<([geom::Pt; 4], f64)>> {
-        let (rw, rh) = det_resize_dims_capped(w as u32, h as u32, self.det_params.resize_long);
+    /// `params_override` / `dims_override` 供低置信度重试传入更宽松参数。
+    fn detect_with(
+        &mut self,
+        gray: &[u8],
+        w: usize,
+        h: usize,
+        params: &DetParams,
+        dims: (u32, u32),
+    ) -> Result<Vec<([geom::Pt; 4], f64)>> {
+        let (rw, rh) = dims;
         // 灰度单通道缩放 → CHW 三通道复制+归一化一步完成（零中间缓冲）
         let resized = imgops::resize_hwc(gray, w, h, 1, rw as usize, rh as usize);
         let input = imgops::det_normalize_chw_gray(&resized, rw as usize, rh as usize);
@@ -461,9 +542,15 @@ impl OnnxRecognizer {
                 "det 输出数据长度 {} 与 shape {shape:?} 不符", data.len()
             )));
         }
-        let mut boxes = db_postprocess(data, pw, ph, w as u32, h as u32, &self.det_params);
+        let mut boxes = db_postprocess(data, pw, ph, w as u32, h as u32, params);
         sort_boxes_reading_order(&mut boxes);
         Ok(boxes)
+    }
+
+    fn detect(&mut self, gray: &[u8], w: usize, h: usize) -> Result<Vec<([geom::Pt; 4], f64)>> {
+        let dims = self.det_dims(w, h);
+        let params = self.det_params;
+        self.detect_with(gray, w, h, &params, dims)
     }
 
     /// rec：批量识别裁剪图，返回 (text, confidence) 顺序与输入一致。
@@ -511,14 +598,13 @@ impl OnnxRecognizer {
         Ok(results)
     }
 
-    /// 单张灰度条带 → 拼接文本 + 平均置信度。
-    fn recognize_gray(&mut self, gray: &[u8], w: usize, h: usize) -> Result<(String, f64)> {
-        let boxes = self.detect(gray, w, h)?;
+    /// 文本框 → 裁剪 → 批量 rec → 拼接文本 + 平均置信度。
+    fn rec_boxes(&mut self, gray: &[u8], w: usize, h: usize, boxes: &[([geom::Pt; 4], f64)]) -> Result<(String, f64)> {
         if boxes.is_empty() {
             return Ok((String::new(), 0.0));
         }
         let mut crops = Vec::new();
-        for (quad, _) in &boxes {
+        for (quad, _) in boxes {
             match geom::crop_rotate(gray, w, h, quad) {
                 Some(c) => crops.push(c),
                 // 退化框占位（白底，避免黑块被误识别），保持索引对齐
@@ -538,6 +624,42 @@ impl OnnxRecognizer {
         }
         let conf = if conf_n > 0 { conf_sum / conf_n as f64 } else { 0.0 };
         Ok((joined, conf))
+    }
+
+    /// 单张灰度条带 → 拼接文本 + 平均置信度。
+    /// 低置信度时用更宽松 det 阈值 + 更大输入重试一次，取置信度更高结果。
+    fn recognize_gray(&mut self, gray: &[u8], w: usize, h: usize) -> Result<(String, f64)> {
+        let dims = self.det_dims(w, h);
+        let params = self.det_params;
+        let boxes = self.detect_with(gray, w, h, &params, dims)?;
+        let (text, conf) = self.rec_boxes(gray, w, h, &boxes)?;
+
+        let need_retry = self.retry_low_conf
+            && (boxes.is_empty() || conf < self.review_threshold);
+        if !need_retry {
+            return Ok((text, conf));
+        }
+        // 重试：阈值放宽（thresh×0.6 / box_thresh×0.75），短边放大 1.5 倍
+        let mut p2 = params;
+        p2.thresh = (params.thresh * 0.6).max(0.05);
+        p2.box_thresh = (params.box_thresh * 0.75).max(0.1);
+        let short2 = if self.det_short_side > 0 { (self.det_short_side as f64 * 1.5) as u32 } else { 0 };
+        let dims2 = if short2 > 0 {
+            det_resize_strip(w as u32, h as u32, short2, self.det_max_pixels)
+        } else {
+            det_resize_dims_capped_px(w as u32, h as u32, params.resize_long, self.det_max_pixels)
+        };
+        if dims2 == dims && p2 == params {
+            return Ok((text, conf));
+        }
+        let boxes2 = self.detect_with(gray, w, h, &p2, dims2)?;
+        let (text2, conf2) = self.rec_boxes(gray, w, h, &boxes2)?;
+        if conf2 > conf || (text.is_empty() && !text2.is_empty()) {
+            tracing::debug!(conf1 = conf, conf2 = conf2, "低置信度重试取得更优结果");
+            Ok((text2, conf2))
+        } else {
+            Ok((text, conf))
+        }
     }
 }
 
@@ -657,16 +779,34 @@ mod tests {
 
     #[test]
     fn det_dims_capped_for_long_strip() {
-        // 细长条带上限保护：面积不超过 4M 像素，且保持 32 倍数与纵横比近似
+        // 细长条带上限保护：面积不超过配置上限，且保持 32 倍数与纵横比近似
         let (w, h) = det_resize_dims_capped(720, 60, None);
-        assert!((w as usize) * (h as usize) <= 4_200_000, "{w}x{h}");
+        assert!((w as usize) * (h as usize) <= DET_MAX_PIXELS, "{w}x{h}");
         assert_eq!(w % 32, 0);
         assert_eq!(h % 32, 0);
-        // small 档正常尺寸不受 cap 影响（1024x640 = 65 万像素，远低于上限）
+        // small 档正常尺寸不受 cap 影响（1024x640 = 65 万像素，低于上限）
         assert_eq!(det_resize_dims_capped(1920, 1080, Some(960)), (1024, 640));
         assert_eq!(det_resize_dims_capped(320, 40, Some(960)), (1024, 128));
-        // 细长条带 cap 后实测 7072x576 ≈ 407 万像素
-        assert_eq!((w, h), (7072, 576));
+        // 自定义上限同样生效
+        let (w2, h2) = det_resize_dims_capped_px(720, 60, None, 4_200_000);
+        assert_eq!((w2, h2), (7072, 576));
+    }
+
+    #[test]
+    fn det_strip_short_side_strategy() {
+        // 720x60 短边 60 ≥ 48：不放大，仅取 32 倍 → 736x64（4.7 万像素）
+        assert_eq!(det_resize_strip(720, 60, 48, 1_500_000), (736, 64));
+        // 矮条带 720x30：放大 1.6 倍 → 1152x48
+        assert_eq!(det_resize_strip(720, 30, 48, 1_500_000), (1152, 48));
+        // short_side=0：不放大
+        assert_eq!(det_resize_strip(720, 60, 0, 1_500_000), (736, 64));
+        // 极端细长在像素上限内收敛
+        let (w, h) = det_resize_strip(4000, 20, 48, 1_500_000);
+        assert!((w as usize) * (h as usize) <= 1_500_000, "{w}x{h}");
+        assert_eq!(w % 32, 0);
+        assert_eq!(h % 32, 0);
+        // 全帧尺寸走短边策略也只放大到 48 短边（不放大 1080p）
+        assert_eq!(det_resize_strip(1920, 1080, 48, 1_500_000), (1920, 1088));
     }
 
     #[test]

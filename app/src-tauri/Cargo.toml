@@ -15,7 +15,9 @@ name = "hse-desktop"
 path = "src/main.rs"
 
 [features]
-default = []
+# v0.2.0：桌面端默认启用 DirectML GPU 加速（运行时 device=auto，
+# 无可用 GPU 自动回退 CPU）。CLI/server 同样默认启用，可 --no-default-features 关闭。
+default = ["directml"]
 directml = ["hse-cli/directml"]
 
 [build-dependencies]

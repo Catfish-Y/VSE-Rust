@@ -5,6 +5,8 @@
       "../../dist/ffmpeg/ffprobe.exe": "ffprobe.exe",
       "../../dist/ort/onnxruntime.dll": "onnxruntime.dll",
       "../../dist/ort/ONNXRUNTIME_LICENSE": "ONNXRUNTIME_LICENSE",
+      "../../dist/dml/DirectML.dll": "DirectML.dll",
+      "../../dist/dml/DIRECTML_LICENSE": "DIRECTML_LICENSE",
       "../../dist/models/PP-OCRv6_tiny_det_onnx/inference.onnx": "models/PP-OCRv6_tiny_det_onnx/inference.onnx",
       "../../dist/models/PP-OCRv6_tiny_det_onnx/inference.yml": "models/PP-OCRv6_tiny_det_onnx/inference.yml",
       "../../dist/models/PP-OCRv6_tiny_rec_onnx/inference.onnx": "models/PP-OCRv6_tiny_rec_onnx/inference.onnx",

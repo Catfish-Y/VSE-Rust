@@ -2,9 +2,11 @@
   import { invoke } from "@tauri-apps/api/core";
   import { listen } from "@tauri-apps/api/event";
   import { open } from "@tauri-apps/plugin-dialog";
-  import VideoPicker from "./lib/VideoPicker.svelte";
+  import VideoPreview from "./lib/VideoPreview.svelte";
   import ProgressPanel from "./lib/ProgressPanel.svelte";
   import ResultView from "./lib/ResultView.svelte";
+  import SettingsModal from "./lib/SettingsModal.svelte";
+  import { loadSettings, toSettingsArg } from "./lib/settings.js";
 
   let videoPath = $state("");
   let probe = $state(null);
@@ -21,6 +23,10 @@
   let manifest = $state(null);
   let errorMsg = $state("");
   let busy = $state(false);
+
+  let settings = $state(loadSettings());
+  let settingsOpen = $state(false);
+  let seekRequest = $state(null);
 
   const STAGES = ["M0", "M1", "M2", "M3", "M4", "M5", "M6"];
   const STAGE_NAMES = {
@@ -90,6 +96,7 @@
         mmprojPath: runtime === "llama-server" && mmprojPath ? mmprojPath : null,
         onnxModelDir: runtime === "onnx" && onnxModelDir ? onnxModelDir : null,
         onnxTier: runtime === "onnx" ? onnxTier : null,
+        settings: runtime === "onnx" ? toSettingsArg(settings) : null,
       });
       taskId = id;
       // 立即拉一次状态，避免首个事件到达前界面空白
@@ -99,6 +106,12 @@
       busy = false;
     }
   }
+
+  let deviceLabel = $derived(
+    settings.onnxDevice === "cpu" ? "CPU"
+      : settings.onnxDevice === "gpu" ? `GPU #${settings.onnxGpuId ?? 0}`
+      : "自动 GPU"
+  );
 
   let canStart = $derived(
     videoPath && probe && !busy &&
@@ -112,18 +125,24 @@
   <div class="brand">
     <span class="logo">HSE</span>
     <span>视频硬字幕提取</span>
-    <span class="muted ver">Rust · 离线</span>
+    <span class="muted ver">v0.2.0 · Rust · 离线</span>
   </div>
-  <button onclick={pickVideo}>选择视频</button>
+  <div class="head-actions">
+    <button class="secondary" onclick={() => (settingsOpen = true)}>⚙ 设置</button>
+    <button onclick={pickVideo}>选择视频</button>
+  </div>
 </header>
 
 <main>
   <section class="left">
-    <VideoPicker
+    <VideoPreview
+      {videoPath}
       {probe}
       previewSrc={probe ? `data:image/jpeg;base64,${probe.preview_jpeg}` : null}
       bind:roi
       {probing}
+      {seekRequest}
+      onSeekHandled={() => (seekRequest = null)}
     />
     {#if errorMsg}<div class="panel err-box">{errorMsg}</div>{/if}
     {#if probe?.has_soft_sub}
@@ -147,6 +166,10 @@
           <option value="small">Small（均衡，30MB，随包·推荐）</option>
           <option value="medium">Medium（精准，132MB，随包）</option>
         </select>
+        <div class="quick-row muted">
+          <span>设备：{deviceLabel}</span>
+          <button class="link" onclick={() => (settingsOpen = true)}>更多参数 → 设置</button>
+        </div>
         <label>模型目录（可选，缺省用随包 models/）</label>
         <input bind:value={onnxModelDir} placeholder="留空使用程序目录 models/" />
         <p class="muted" style="font-size:12px;margin-top:6px">
@@ -182,10 +205,12 @@
 
     <ProgressPanel {manifest} {STAGES} {STAGE_NAMES} />
     {#if manifest?.status === "done"}
-      <ResultView {taskId} />
+      <ResultView {taskId} onSeek={(t) => (seekRequest = t)} />
     {/if}
   </aside>
 </main>
+
+<SettingsModal bind:open={settingsOpen} bind:settings />
 
 <style>
   header {
@@ -199,12 +224,18 @@
     border-radius: 6px; padding: 3px 8px; font-size: 13px;
   }
   .ver { font-size: 12px; }
+  .head-actions { display: flex; gap: 8px; }
   main { flex: 1; display: flex; gap: 14px; padding: 14px 18px; overflow: hidden; }
   .left { flex: 1.4; display: flex; flex-direction: column; gap: 12px; overflow-y: auto; }
   .right { flex: 1; display: flex; flex-direction: column; gap: 12px; overflow-y: auto; min-width: 360px; }
   h3 { font-size: 14px; font-weight: 500; margin-bottom: 4px; }
   .row { display: flex; gap: 8px; }
   .row input { flex: 1; }
+  .quick-row {
+    display: flex; justify-content: space-between; align-items: center;
+    font-size: 12px; margin-top: 8px;
+  }
+  .link { background: none; color: var(--accent2); padding: 0; font-size: 12px; }
   .start-row { margin-top: 16px; }
   .start-row button { width: 100%; padding: 10px; }
   .err-box { color: var(--err); border-color: var(--err); }

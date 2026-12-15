@@ -58,7 +58,14 @@ pub fn build_strips(
         }).unwrap_or(false);
 
         if same {
-            if let Some(s) = cur.as_mut() { s.end_t = fr.t; }
+            if let Some(s) = cur.as_mut() {
+                s.end_t = fr.t;
+                // 代表帧上限：超限只延长时间轴，不再往条带里塞帧。
+                // onnx 档强制 1（流水线设置），避免多帧文字混入同一条字幕。
+                if (s.frames.len() as u32) < cfg.max_frames_per_strip.max(1) {
+                    s.frames.push(img.clone());
+                }
+            }
         } else {
             // 新句：结束旧句
             if let Some(s) = cur.take() { sentences.push(s); }

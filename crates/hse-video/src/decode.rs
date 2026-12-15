@@ -3,7 +3,7 @@
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdout, Stdio};
 
 use hse_core::error::{HseError, Result};
 use image::GrayImage;
@@ -50,7 +50,7 @@ impl FrameReader {
         if spec.sample_fps <= 0.0 {
             return Err(HseError::ConfigInvalid("sample_fps 必须 > 0".into()));
         }
-        let mut cmd = Command::new(ffmpeg_bin());
+        let mut cmd = hse_core::proc::command_no_window(ffmpeg_bin());
         cmd.args(["-hide_banner", "-loglevel", "error"]);
         if spec.start_t > 0.0 {
             cmd.args(["-ss", &format!("{:.3}", spec.start_t)]);
@@ -211,7 +211,7 @@ fn seek_raw(
     };
     let channels = if rgb { 3 } else { 1 };
     let fmt = if rgb { "rgb24" } else { "gray" };
-    let mut cmd = Command::new(ffmpeg_bin());
+    let mut cmd = hse_core::proc::command_no_window(ffmpeg_bin());
     cmd.args(["-hide_banner", "-loglevel", "error", "-ss", &format!("{t:.3}"), "-i"])
         .arg(video)
         .args(["-frames:v", "1"]);
