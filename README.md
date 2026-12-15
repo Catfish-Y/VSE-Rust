@@ -50,7 +50,7 @@ docs/             技术路线、外部资产准备清单
 一键准备（逐文件字节数 + SHA256 校验）：
 
 ```powershell
-pwsh scripts/fetch-ffmpeg.ps1 -Dest third_party/ffmpeg           # 自建精简包，目标 < 40MB
+pwsh scripts/fetch-ffmpeg.ps1 -Dest third_party/ffmpeg           # 自建精简包，实测 23.01MB
 pwsh scripts/fetch-models.ps1 -Dest third_party/models           # 三档全下，约 168MiB
 pwsh scripts/fetch-models.ps1 -Dest third_party/models -Tiers small
 ```
