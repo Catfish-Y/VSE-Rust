@@ -38,6 +38,21 @@ pub fn resize_hwc(src: &[u8], w: usize, h: usize, c: usize, nw: usize, nh: usize
     out
 }
 
+/// N3 修复：把等比缩放后的 HWC 图像**右/下补零**到目标尺寸
+/// （PaddleOCR det 的 resize + pad 语义，替代宽高各自独立取 32 倍数的双轴拉伸）。
+/// 要求 nw≥w、nh≥h；尺寸相同时直接复制返回。
+pub fn pad_hwc(src: &[u8], w: usize, h: usize, c: usize, nw: usize, nh: usize) -> Vec<u8> {
+    assert!(nw >= w && nh >= h && c > 0);
+    if nw == w && nh == h { return src.to_vec(); }
+    let mut out = vec![0u8; nw * nh * c];
+    for y in 0..h {
+        let d = y * nw * c;
+        let s = y * w * c;
+        out[d..d + w * c].copy_from_slice(&src[s..s + w * c]);
+    }
+    out
+}
+
 /// det 预处理：HWC u8 → CHW f32，ImageNet 归一化
 /// （scale 1/255, mean=[0.485,0.456,0.406], std=[0.229,0.224,0.225]）。
 pub fn det_normalize_chw(rgb: &[u8], w: usize, h: usize) -> Vec<f32> {

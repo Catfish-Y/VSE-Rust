@@ -103,11 +103,39 @@ impl Roi {
         let b = self.bottom().saturating_add(padding).min(frame_h);
         Roi { x, y, width: r.saturating_sub(x), height: b.saturating_sub(y) }
     }
+
+    /// BUG-01/07 修复：把 ROI 对齐到 ffmpeg `crop` 滤镜的实际行为。
+    ///
+    /// ffmpeg crop 默认 `exact=0`，对 yuv420p/yuv422p 等色度二次采样格式会把
+    /// 请求的 x/y/w/h **向下取偶**（vf_crop.c: `s->w &= ~((1<<hsub)-1)` 等）。
+    /// 若 Rust 端按名义（可能为奇数）尺寸计算 rawvideo 管道的帧字节数，
+    /// 与 ffmpeg 实际输出（偶数尺寸）不符 → 字节流切分逐帧失步，
+    /// 落盘图像出现整体斜切 + 纵向截断交换（v0.3.0 实测事故根因）。
+    ///
+    /// 本方法在**进入任何 ffmpeg crop / 尺寸计算之前**统一执行同样的取偶，
+    /// 保证名义值 == 实际输出值。所有产生 ROI 的路径（CLI 自动候选、
+    /// 用户手选、GUI 候选）都必须经过它。
+    ///
+    /// - x/y/w/h 一律向下取偶（只缩不涨，不会越出 clamp 后的帧边界）；
+    /// - 对齐后宽或高 < 2（ffmpeg crop 会报错）返回 None。
+    pub fn align_chroma(&self) -> Option<Roi> {
+        let x = self.x & !1;
+        let y = self.y & !1;
+        let w = self.width & !1;
+        let h = self.height & !1;
+        if w < 2 || h < 2 { return None; }
+        Some(Roi { x, y, width: w, height: h })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StripConfig {
+    /// 采样帧率**兜底值**（BUG-05）。
+    ///
+    /// M2 的断句阈值与 end_t 补偿现在由 `frames.json` 的实测抽帧间隔决定
+    /// （见 `hse_strip::measured_sample_interval`），本字段仅在帧记录
+    /// 不足/时间戳异常时回退使用。要调时间轴精度请改 `detection.search_fps`。
     #[serde(default = "s_fps")]
     pub fps: f64,
     #[serde(default = "s_phash")]
@@ -532,6 +560,42 @@ mod tests {
         let p = Roi { x: 4, y: 4, width: 10, height: 10 }.pad(8, 100, 100);
         assert_eq!((p.x, p.y), (0, 0));
         assert_eq!(p.right(), 22);
+    }
+
+    /// BUG-01/07 回归：事故任务的真实 ROI（宽高双奇数、y 也是奇数）。
+    #[test]
+    fn roi_align_chroma_real_case() {
+        let r = Roi { x: 878, y: 1905, width: 2401, height: 191 };
+        let a = r.align_chroma().unwrap();
+        assert_eq!((a.x, a.y, a.width, a.height), (878, 1904, 2400, 190));
+        // 只缩不涨：右/下边界不得越过原 ROI
+        assert!(a.right() <= r.right());
+        assert!(a.bottom() <= r.bottom());
+        // 幂等
+        assert_eq!(a.align_chroma().unwrap(), a);
+    }
+
+    #[test]
+    fn roi_align_chroma_rules() {
+        // 全偶数不变
+        let e = Roi { x: 10, y: 20, width: 100, height: 40 };
+        assert_eq!(e.align_chroma().unwrap(), e);
+        // 全奇数一律向下取偶
+        let o = Roi { x: 11, y: 21, width: 101, height: 41 };
+        let a = o.align_chroma().unwrap();
+        assert_eq!((a.x, a.y, a.width, a.height), (10, 20, 100, 40));
+        // 对齐后仍在 clamp 边界内（先 clamp 再 align 的顺序）
+        let c = Roi { x: 1900, y: 1070, width: 100, height: 100 }
+            .clamp_to(1920, 1080).unwrap();
+        assert_eq!((c.width, c.height), (20, 10));
+        let ca = c.align_chroma().unwrap();
+        assert!(ca.right() <= 1920 && ca.bottom() <= 1080);
+        // 过小 → None（ffmpeg crop 会拒绝）
+        assert!(Roi { x: 0, y: 0, width: 1, height: 40 }.align_chroma().is_none());
+        assert!(Roi { x: 0, y: 0, width: 40, height: 1 }.align_chroma().is_none());
+        assert!(Roi { x: 0, y: 0, width: 0, height: 0 }.align_chroma().is_none());
+        // 最小合法：2x2
+        assert!(Roi { x: 1, y: 1, width: 3, height: 3 }.align_chroma().is_some());
     }
 
     #[test]

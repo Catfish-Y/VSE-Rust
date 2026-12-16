@@ -223,17 +223,71 @@ pub fn det_resize_dims_capped_px(src_w: u32, src_h: u32, resize_long: Option<u32
     cap_dims(w, h, max_pixels, if resize_long.is_some() { 128 } else { 32 })
 }
 
-/// 字幕条带专用 det 尺寸策略（v0.2.0 默认路径）：
-/// 按短边（条带高度）等比放大到 short_side（只放大不缩小），宽高取 32 倍数。
-/// 960x80 → 短边 48 时不放大（80≥48）→ 960x96，仅 9.2 万像素；
+/// det 输入方案（N3 修复）：先等比缩放，再右/下 pad 到 32 倍数。
+// 含 f64 的 visible 比例，不能 derive Eq（f64 无 Eq 实现）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DetResizePlan {
+    /// 等比缩放后的**有效内容尺寸**（不含 pad）
+    pub content: (u32, u32),
+    /// pad 到 32 倍数后的模型输入尺寸
+    pub dims: (u32, u32),
+    /// 有效内容占输入的比例 `(cw/rw, ch/rh)`，供框坐标映射与 pad 区屏蔽
+    pub visible: (f64, f64),
+}
+
+impl DetResizePlan {
+    fn new(content: (u32, u32), dims: (u32, u32)) -> Self {
+        Self {
+            content, dims,
+            visible: (
+                content.0 as f64 / dims.0 as f64,
+                content.1 as f64 / dims.1 as f64,
+            ),
+        }
+    }
+}
+
+fn ceil32(v: u32) -> u32 { (v.saturating_add(31) / 32 * 32).max(32) }
+
+/// 字幕条带专用 det 尺寸策略（v0.2.0 引入，N3 修复）：
+/// 按短边（条带高度）等比放大到 short_side（只放大不缩小），
+/// **再右/下 pad 到 32 倍数**（PaddleOCR `resize+pad` 语义）。
+///
+/// 旧实现把宽、高各自独立 round 到 32 倍数 = 双轴拉伸：
+/// 720x60 → 736x64（宽 +2.2%、高 +6.7%），纵横比失真导致 det 框坐标偏差、边缘字易切边。
+/// 现在 720x60 → content 720x60 + pad 到 736x64，画面本身严格等比，pad 区不参与检测。
+///
+/// 960x80 → 短边 48 时不放大（80≥48）→ content 960x80，dims 960x96，仅 9.2 万像素；
 /// 对比模型默认策略的数百万像素快约两个数量级，
 /// 且文字高度与 rec 的 48px 训练尺度匹配，精度不降反升。
-pub fn det_resize_strip(src_w: u32, src_h: u32, short_side: u32, max_pixels: usize) -> (u32, u32) {
+pub fn det_resize_plan(src_w: u32, src_h: u32, short_side: u32, max_pixels: usize) -> DetResizePlan {
     let (w, h) = (src_w.max(1), src_h.max(1));
     let short = w.min(h) as f64;
-    let ratio = if short_side > 0 && short < short_side as f64 { short_side as f64 / short } else { 1.0 };
-    let near32 = |v: f64| (((v / 32.0).round() as u32) * 32).max(32);
-    cap_dims(near32(w as f64 * ratio), near32(h as f64 * ratio), max_pixels, 32)
+    let mut ratio = if short_side > 0 && short < short_side as f64 { short_side as f64 / short } else { 1.0 };
+    let cap = max_pixels.max(10_000);
+    // 像素上限按 **pad 后的输入** 校验。先用解析式一次性缩到上限附近
+    // （sqrt 比例），再迭代微调 ceil32 额外引入的 ≤31px/轴，避免极端尺寸下
+    // 32 轮等比回缩仍收敛不到目标。
+    let c0 = (w as f64 * ratio).round().max(1.0) as u32;
+    let r0 = (h as f64 * ratio).round().max(1.0) as u32;
+    let px0 = ceil32(c0) as f64 * ceil32(r0) as f64;
+    if px0 > cap as f64 { ratio *= (cap as f64 / px0).sqrt(); }
+    for _ in 0..32 {
+        let cw = (w as f64 * ratio).round().max(1.0) as u32;
+        let ch = (h as f64 * ratio).round().max(1.0) as u32;
+        let dims = (ceil32(cw), ceil32(ch));
+        if (dims.0 as usize).saturating_mul(dims.1 as usize) <= cap {
+            return DetResizePlan::new((cw, ch), dims);
+        }
+        ratio *= 0.98;
+    }
+    // 理论上不可达（cap≥10000 > 32x32=1024），保留确定性兜底
+    DetResizePlan::new((1, 1), (32, 32))
+}
+
+/// 兼容包装：只返回模型输入尺寸（pad 后）。新代码请用 `det_resize_plan`。
+pub fn det_resize_strip(src_w: u32, src_h: u32, short_side: u32, max_pixels: usize) -> (u32, u32) {
+    det_resize_plan(src_w, src_h, short_side, max_pixels).dims
 }
 
 fn cap_dims(w: u32, h: u32, max_pixels: usize, align: u32) -> (u32, u32) {
@@ -286,6 +340,9 @@ pub fn box_score_fast(pred: &[f32], w: usize, h: usize, quad: &[geom::Pt; 4]) ->
 
 /// DB 后处理：概率图 → 文本框列表（四点，源图坐标系，已 clip）。
 /// `pred` 为模型输出概率图 (ph, pw)；src_w/src_h 为原图尺寸。
+/// `visible` = 有效内容占 det 输入的比例 `(cw/rw, ch/rh)`（N3 修复）。
+/// 无 pad 时传 (1.0, 1.0)。pad 区在概率图上被屏蔽，且框坐标按有效比例映射，
+/// 避免右/下 padding 造成坐标偏移或贴边假框。
 pub fn db_postprocess(
     pred: &[f32],
     pw: usize,
@@ -293,11 +350,25 @@ pub fn db_postprocess(
     src_w: u32,
     src_h: u32,
     p: &DetParams,
+    visible: (f64, f64),
 ) -> Vec<([geom::Pt; 4], f64)> {
+    if pw == 0 || ph == 0 { return Vec::new(); }
     debug_assert_eq!(pred.len(), pw * ph);
-    let bitmap: Vec<u8> = pred.iter().map(|&v| if v > p.thresh { 1 } else { 0 }).collect();
-    let scale_w = src_w as f64 / pw as f64;
-    let scale_h = src_h as f64 / ph as f64;
+    let vw = visible.0.clamp(1e-6, 1.0);
+    let vh = visible.1.clamp(1e-6, 1.0);
+    // 概率图上有效内容对应的列/行数（右、下 pad 区域一律置 0）
+    let valid_x = (pw as f64 * vw).ceil() as usize;
+    let valid_y = (ph as f64 * vh).ceil() as usize;
+    let bitmap: Vec<u8> = pred.iter().enumerate()
+        .map(|(i, &v)| {
+            let (x, y) = (i % pw, i / pw);
+            if x < valid_x && y < valid_y && v > p.thresh { 1 } else { 0 }
+        })
+        .collect();
+    // 概率图坐标 → 源图坐标：pw 对应整张（含 pad 的）det 输入 rw，
+    // 其中只有 cw 列是内容，故有效的比例换算需除以 visible。
+    let scale_w = src_w as f64 / (pw as f64 * vw);
+    let scale_h = src_h as f64 / (ph as f64 * vh);
 
     let mut contours = geom::find_contours(&bitmap, pw, ph);
     // 与 PaddleX 一致：按轮廓点数降序取前 max_candidates（大框优先）
@@ -334,8 +405,33 @@ pub fn db_postprocess(
     out
 }
 
-/// 文本框阅读顺序排序：先按行（中心 y 聚类，行高半数容差），行内按 x。
+/// 文本框阅读顺序排序：**先聚行，再行内按 x**（BUG-02 修复）。
+///
+/// 旧实现用 `sort_by` + 成对容差比较器：
+/// ```text
+/// tol = max(h_a, h_b) * 0.5;
+/// if |cy_a - cy_b| > tol { 比 y } else { 比 x }
+/// ```
+/// 这个比较器**不满足传递性**，而 `sort_by` 要求全序。已验证的环反例
+/// （三个 40×20 框，左上角坐标；中心 = (x+20, y+10)，tol = 20×0.5 = 10）：
+///   A: (40, 0)  → cx=60, cy=10
+///   B: (0, 12)  → cx=20, cy=22
+///   C: (20, 2)  → cx=40, cy=12
+///   A vs B：|10-22|=12 > 10 → 比 y → **A < B**
+///   B vs C：|22-12|=10 ≤ 10 → 比 x → 20 < 40 → **B < C**
+///   C vs A：|12-10|=2  ≤ 10 → 比 x → 40 < 60 → **C < A**
+/// 即 A < B < C < A，一个三元环。
+/// Rust 的 sort 遇到非传递比较器不 panic，而是产出**不确定顺序**，
+/// 表现为同一行文字碎片被排成「后半句 + 前半句」
+/// （用户实测：「当数字浪潮遇见千年营造智慧」→「千年营造智慧 当数字浪潮遇见」）。
+///
+/// 现在改为两阶段确定性算法：
+/// 1. 按中心 y 升序遍历，用「与当前行**首框**中心 y 的差 ≤ 行高半数」聚行
+///    （锚定首框而非两两比较，杜绝链式漂移）；
+/// 2. 行内按中心 x 升序（x 相同按 y，再按原始下标保证稳定）。
+/// 结果是全序、可复现，且同行碎片的 y 抖动不再影响顺序。
 pub fn sort_boxes_reading_order(boxes: &mut [([geom::Pt; 4], f64)]) {
+    if boxes.len() < 2 { return; }
     let center = |q: &[geom::Pt; 4]| -> geom::Pt {
         (
             q.iter().map(|p| p.0).sum::<f64>() / 4.0,
@@ -346,15 +442,50 @@ pub fn sort_boxes_reading_order(boxes: &mut [([geom::Pt; 4], f64)]) {
         let d = |a: geom::Pt, b: geom::Pt| ((a.0 - b.0).powi(2) + (a.1 - b.1).powi(2)).sqrt();
         d(q[0], q[3]).max(d(q[1], q[2]))
     };
-    boxes.sort_by(|a, b| {
-        let (ca, cb) = (center(&a.0), center(&b.0));
-        let tol = height(&a.0).max(height(&b.0)) * 0.5;
-        if (ca.1 - cb.1).abs() > tol {
-            ca.1.partial_cmp(&cb.1).unwrap()
-        } else {
-            ca.0.partial_cmp(&cb.0).unwrap()
-        }
+
+    // 阶段 1：按中心 y 升序（全序，稳定）
+    let mut idx: Vec<usize> = (0..boxes.len()).collect();
+    idx.sort_by(|&a, &b| {
+        let (ca, cb) = (center(&boxes[a].0), center(&boxes[b].0));
+        ca.1.partial_cmp(&cb.1).unwrap_or(std::cmp::Ordering::Equal)
+            .then(ca.0.partial_cmp(&cb.0).unwrap_or(std::cmp::Ordering::Equal))
+            .then(a.cmp(&b))
     });
+
+    // 阶段 2：聚行 —— 与行首框中心 y 的差 ≤ 行高半数即同行
+    let mut rows: Vec<Vec<usize>> = Vec::new();
+    for i in idx {
+        let cy = center(&boxes[i].0).1;
+        let h = height(&boxes[i].0);
+        let joined = rows.last_mut().filter(|row| {
+            let anchor = row[0];
+            let acy = center(&boxes[anchor].0).1;
+            let ah = height(&boxes[anchor].0);
+            let tol = ah.max(h) * 0.5;
+            (cy - acy).abs() <= tol
+        });
+        match joined {
+            Some(row) => row.push(i),
+            None => rows.push(vec![i]),
+        }
+    }
+
+    // 阶段 3：行内按 x 升序，写回
+    let mut order: Vec<usize> = Vec::with_capacity(boxes.len());
+    for mut row in rows {
+        row.sort_by(|&a, &b| {
+            let (ca, cb) = (center(&boxes[a].0), center(&boxes[b].0));
+            ca.0.partial_cmp(&cb.0).unwrap_or(std::cmp::Ordering::Equal)
+                .then(ca.1.partial_cmp(&cb.1).unwrap_or(std::cmp::Ordering::Equal))
+                .then(a.cmp(&b))
+        });
+        order.extend(row);
+    }
+    // 按 order 重排：元素是 Copy（[Pt;4] 与 f64 都是），先快照再按下标写回。
+    let snapshot: Vec<([geom::Pt; 4], f64)> = boxes.to_vec();
+    for (dst, &from) in order.iter().enumerate() {
+        boxes[dst] = snapshot[from];
+    }
 }
 
 /// rec 输入宽度（_prepare_rec_image）：保持纵横比缩放到高 48，
@@ -508,30 +639,39 @@ impl OnnxRecognizer {
     /// 由流水线注入低置信度判定阈值（与 review_confidence_threshold 同源）。
     pub fn set_review_threshold(&mut self, t: f64) { self.review_threshold = t.clamp(0.0, 1.0); }
 
-    /// det 尺寸：字幕条带短边策略优先，0 时退回模型默认策略。
-    fn det_dims(&self, w: usize, h: usize) -> (u32, u32) {
-        if self.det_short_side > 0 {
-            det_resize_strip(w as u32, h as u32, self.det_short_side, self.det_max_pixels)
+    /// det 输入方案：字幕条带短边策略优先，0 时退回模型默认策略（该分支无 pad）。
+    fn det_plan(&self, w: usize, h: usize) -> DetResizePlan {
+        self.det_plan_with_short(w, h, self.det_short_side)
+    }
+
+    fn det_plan_with_short(&self, w: usize, h: usize, short_side: u32) -> DetResizePlan {
+        if short_side > 0 {
+            det_resize_plan(w as u32, h as u32, short_side, self.det_max_pixels)
         } else {
-            det_resize_dims_capped_px(w as u32, h as u32, self.det_params.resize_long, self.det_max_pixels)
+            let dims = det_resize_dims_capped_px(
+                w as u32, h as u32, self.det_params.resize_long, self.det_max_pixels,
+            );
+            DetResizePlan::new(dims, dims)
         }
     }
 
     /// det：**彩色**条带 → 文本框（源图坐标，阅读顺序）。
     /// v0.3.0：输入由灰度改为 RGB HWC，真彩色更贴合 PP-OCRv6 训练分布。
-    /// `params` / `dims` 供低置信度重试传入更宽松参数与更大输入。
+    /// `params` / `plan` 供低置信度重试传入更宽松参数与更大输入。
     fn detect_with(
         &mut self,
         rgb: &[u8],
         w: usize,
         h: usize,
         params: &DetParams,
-        dims: (u32, u32),
+        plan: DetResizePlan,
     ) -> Result<Vec<([geom::Pt; 4], f64)>> {
-        let (rw, rh) = dims;
-        // RGB 三通道缩放 → CHW + ImageNet 归一化
-        let resized = imgops::resize_hwc(rgb, w, h, 3, rw as usize, rh as usize);
-        let input = imgops::det_normalize_chw(&resized, rw as usize, rh as usize);
+        let (cw, ch) = plan.content;
+        let (rw, rh) = plan.dims;
+        // N3 修复：先等比缩放到 content，再右/下补零到 32 倍数（不双轴拉伸）
+        let resized = imgops::resize_hwc(rgb, w, h, 3, cw as usize, ch as usize);
+        let padded = imgops::pad_hwc(&resized, cw as usize, ch as usize, 3, rw as usize, rh as usize);
+        let input = imgops::det_normalize_chw(&padded, rw as usize, rh as usize);
 
         let tensor = Value::from_array((vec![1usize, 3, rh as usize, rw as usize], input))
             .map_err(|e| HseError::Image(format!("det 张量构造失败: {e}")))?;
@@ -550,7 +690,7 @@ impl OnnxRecognizer {
                 "det 输出数据长度 {} 与 shape {shape:?} 不符", data.len()
             )));
         }
-        let mut boxes = db_postprocess(data, pw, ph, w as u32, h as u32, params);
+        let mut boxes = db_postprocess(data, pw, ph, w as u32, h as u32, params, plan.visible);
         sort_boxes_reading_order(&mut boxes);
         Ok(boxes)
     }
@@ -632,9 +772,9 @@ impl OnnxRecognizer {
     /// 单张**彩色**条带 → 拼接文本 + 平均置信度。
     /// 低置信度时用更宽松 det 阈值 + 更大输入重试一次，取置信度更高结果。
     fn recognize_rgb(&mut self, rgb: &[u8], w: usize, h: usize) -> Result<(String, f64)> {
-        let dims = self.det_dims(w, h);
+        let plan = self.det_plan(w, h);
         let params = self.det_params;
-        let boxes = self.detect_with(rgb, w, h, &params, dims)?;
+        let boxes = self.detect_with(rgb, w, h, &params, plan)?;
         let (text, conf) = self.rec_boxes(rgb, w, h, &boxes)?;
 
         let need_retry = self.retry_low_conf
@@ -647,15 +787,11 @@ impl OnnxRecognizer {
         p2.thresh = (params.thresh * 0.6).max(0.05);
         p2.box_thresh = (params.box_thresh * 0.75).max(0.1);
         let short2 = if self.det_short_side > 0 { (self.det_short_side as f64 * 1.5) as u32 } else { 0 };
-        let dims2 = if short2 > 0 {
-            det_resize_strip(w as u32, h as u32, short2, self.det_max_pixels)
-        } else {
-            det_resize_dims_capped_px(w as u32, h as u32, params.resize_long, self.det_max_pixels)
-        };
-        if dims2 == dims && p2 == params {
+        let plan2 = self.det_plan_with_short(w, h, short2);
+        if plan2 == plan && p2 == params {
             return Ok((text, conf));
         }
-        let boxes2 = self.detect_with(rgb, w, h, &p2, dims2)?;
+        let boxes2 = self.detect_with(rgb, w, h, &p2, plan2)?;
         let (text2, conf2) = self.rec_boxes(rgb, w, h, &boxes2)?;
         if conf2 > conf || (text.is_empty() && !text2.is_empty()) {
             tracing::debug!(conf1 = conf, conf2 = conf2, "低置信度重试取得更优结果");
@@ -719,7 +855,7 @@ mod tests {
                 pred[y * pw + x] = 0.9;
             }
         }
-        let boxes = db_postprocess(&pred, pw, ph, 80, 40, &DetParams::default());
+        let boxes = db_postprocess(&pred, pw, ph, 80, 40, &DetParams::default(), (1.0, 1.0));
         assert_eq!(boxes.len(), 1);
         let (q, score) = &boxes[0];
         assert!(*score > 0.8);
@@ -738,7 +874,7 @@ mod tests {
                 pred[y * pw + x] = 0.35;
             }
         }
-        let boxes = db_postprocess(&pred, pw, ph, 30, 10, &DetParams::default());
+        let boxes = db_postprocess(&pred, pw, ph, 30, 10, &DetParams::default(), (1.0, 1.0));
         assert!(boxes.is_empty());
     }
 
@@ -799,9 +935,9 @@ mod tests {
 
     #[test]
     fn det_strip_short_side_strategy() {
-        // 720x60 短边 60 ≥ 48：不放大，仅取 32 倍 → 736x64（4.7 万像素）
+        // 720x60 短边 60 ≥ 48：不放大的 content 720x60，pad 后 dims 736x64
         assert_eq!(det_resize_strip(720, 60, 48, 1_500_000), (736, 64));
-        // 矮条带 720x30：放大 1.6 倍 → 1152x48，高取 32 倍 → 1152x64
+        // 矮条带 720x30：放大 1.6 倍 → content 1152x48，pad 后 1152x64
         assert_eq!(det_resize_strip(720, 30, 48, 1_500_000), (1152, 64));
         // short_side=0：不放大
         assert_eq!(det_resize_strip(720, 60, 0, 1_500_000), (736, 64));
@@ -810,23 +946,203 @@ mod tests {
         assert!((w as usize) * (h as usize) <= 1_500_000, "{w}x{h}");
         assert_eq!(w % 32, 0);
         assert_eq!(h % 32, 0);
-        // 全帧尺寸不放大（短边 1080 ≥ 48），但 1920x1088=209 万像素超上限
-        // → 等比回缩到 1600x896（143 万像素，32 倍数）。onnx 档实际只喂字幕条带，
+        // 全帧尺寸不放大（短边 1080 ≥ 48），但 pad 后 1920x1088=209 万像素超上限
+        // → 解析式等比回缩 + 迭代微调，结果只需满足 32 倍数与像素上限
+        // （N3 引入解析式后不再固定为某个具体尺寸）。onnx 档实际只喂字幕条带，
         // 此分支仅防误用全帧时爆内存。
-        assert_eq!(det_resize_strip(1920, 1080, 48, 1_500_000), (1600, 896));
+        let (w2, h2) = det_resize_strip(1920, 1080, 48, 1_500_000);
+        assert_eq!(w2 % 32, 0);
+        assert_eq!(h2 % 32, 0);
+        assert!((w2 as usize) * (h2 as usize) <= 1_500_000);
+    }
+
+    /// N3 回归：等比缩放 + 右/下 pad，画面纵横比严格保持（不再是双轴拉伸）。
+    #[test]
+    fn det_resize_plan_keeps_aspect_ratio() {
+        let p = det_resize_plan(720, 60, 48, 1_500_000);
+        assert_eq!(p.content, (720, 60));
+        assert_eq!(p.dims, (736, 64));
+        assert_eq!(p.visible, (720.0 / 736.0, 60.0 / 64.0));
+        assert_eq!(p.dims.0 % 32, 0);
+        assert_eq!(p.dims.1 % 32, 0);
+        assert!(p.visible.0 > 0.0 && p.visible.0 <= 1.0);
+        assert!(p.visible.1 > 0.0 && p.visible.1 <= 1.0);
+        // 关键：content 与源图同纵横比（旧实现 736/64=11.5，≠ 720/60=12）
+        assert_eq!(p.content.0 as f64 / p.content.1 as f64, 720.0 / 60.0);
+        assert!((p.dims.0 as f64 / p.dims.1 as f64 - 12.0).abs() > 0.1, "pad 区不参与画面");
+
+        // 短边放大：ratio=1.6，content 两轴同倍率
+        let q = det_resize_plan(720, 30, 48, 1_500_000);
+        assert_eq!(q.content, (1152, 48));
+        assert_eq!(q.dims, (1152, 64));
+        assert_eq!(q.visible, (1.0, 0.75));
+        assert_eq!(q.content.0 as f64 / q.content.1 as f64, 24.0);
+    }
+
+    /// N3 回归：像素上限按 pad 后输入校验，且回缩仍是等比。
+    #[test]
+    fn det_resize_plan_cap_converges_equally() {
+        let q = det_resize_plan(1920, 1080, 48, 1_500_000);
+        assert_eq!(q.dims.0 % 32, 0);
+        assert_eq!(q.dims.1 % 32, 0);
+        assert!((q.dims.0 as usize) * (q.dims.1 as usize) <= 1_500_000);
+        assert!((q.content.0 as f64 / q.content.1 as f64 - 1920.0 / 1080.0).abs() < 0.01);
+        // 极端细长：不超上限，content 严格等比
+        let r = det_resize_plan(4000, 20, 48, 1_500_000);
+        assert_eq!(r.content, (9600, 48));
+        assert_eq!(r.dims, (9600, 64));
+        assert!((r.dims.0 as usize) * (r.dims.1 as usize) <= 1_500_000);
+        // 退化输入不 panic
+        // 退化 0x0 输入：按 1x1 放大到短边 48，pad 后 64x64
+        assert_eq!(det_resize_plan(0, 0, 48, 0).dims, (64, 64));
+    }
+
+    /// N3 回归：pad 区不产框，且有效区框坐标按 visible 正确映射。
+    #[test]
+    fn db_postprocess_padding_ignored_and_scaled() {
+        let (pw, ph) = (40, 20);
+        let p = DetParams::default();
+        // 高概率矩形完全落在右侧 pad 区（visible.0=0.75 → 有效列 <30）
+        let mut pad_only = vec![0.0f32; pw * ph];
+        for y in 5..=15 {
+            for x in 32..=38 { pad_only[y * pw + x] = 0.9; }
+        }
+        let b_pad = db_postprocess(&pad_only, pw, ph, 80, 40, &p, (0.75, 1.0));
+        assert!(b_pad.is_empty(), "右/下 pad 区不得产生任何框");
+
+        // 同一矩形放在有效区：visible.0=0.75 → scale_w = 80/(40*0.75) ≈ 2.667
+        let mut inside = vec![0.0f32; pw * ph];
+        for y in 5..=15 {
+            for x in 5..=25 { inside[y * pw + x] = 0.9; }
+        }
+        let b_scaled = db_postprocess(&inside, pw, ph, 80, 40, &p, (0.75, 1.0));
+        let b_plain = db_postprocess(&inside, pw, ph, 80, 40, &p, (1.0, 1.0));
+        assert_eq!(b_scaled.len(), 1);
+        assert_eq!(b_plain.len(), 1);
+        let max_x = |q: &[geom::Pt; 4]| q.iter().map(|v| v.0).fold(f64::NEG_INFINITY, f64::max);
+        assert!(max_x(&b_scaled[0].0) > max_x(&b_plain[0].0),
+            "含 pad 时有效区应映射到更宽的源坐标范围");
+    }
+
+    /// N3 回归：pad_hwc 只在右/下补零，内容逐字节不变。
+    #[test]
+    fn pad_hwc_only_right_and_bottom() {
+        let src: Vec<u8> = (0..(2 * 2 * 3)).map(|i| (i + 1) as u8).collect();
+        let out = imgops::pad_hwc(&src, 2, 2, 3, 4, 3);
+        assert_eq!(out.len(), 4 * 3 * 3);
+        // 左上 2x2 内容不变
+        for y in 0..2 {
+            for x in 0..2 {
+                for c in 0..3 {
+                    assert_eq!(out[(y * 4 + x) * 3 + c], src[(y * 2 + x) * 3 + c]);
+                }
+            }
+        }
+        // 右侧 pad 列与底部 pad 行全 0
+        for y in 0..2 {
+            for x in 2..4 {
+                for c in 0..3 { assert_eq!(out[(y * 4 + x) * 3 + c], 0); }
+            }
+        }
+        assert!(out[(2 * 4 * 3)..].iter().all(|&v| v == 0));
+        // 尺寸相同则原样返回
+        assert_eq!(imgops::pad_hwc(&src, 2, 2, 3, 2, 2), src);
+    }
+
+    /// 左上角 (x,y) + 宽 w 高 h 的矩形框（与 mini_boxes 的点序一致）
+    fn rect(x: f64, y: f64, w: f64, h: f64) -> ([geom::Pt; 4], f64) {
+        ([(x, y), (x + w, y), (x + w, y + h), (x, y + h)], 0.9)
     }
 
     #[test]
     fn reading_order_two_lines() {
-        let mk = |x: f64, y: f64| -> ([geom::Pt; 4], f64) {
-            ([(x, y), (x + 40.0, y), (x + 40.0, y + 10.0), (x, y + 10.0)], 0.9)
-        };
+        let mk = |x: f64, y: f64| rect(x, y, 40.0, 10.0);
         // 乱序：第二行左、第一行右、第一行左
         let mut boxes = vec![mk(0.0, 30.0), mk(50.0, 0.0), mk(0.0, 0.0)];
         sort_boxes_reading_order(&mut boxes);
         assert_eq!(boxes[0].0[0], (0.0, 0.0));
         assert_eq!(boxes[1].0[0], (50.0, 0.0));
         assert_eq!(boxes[2].0[0], (0.0, 30.0));
+    }
+
+    /// BUG-02 回归①：旧比较器在此输入上构成 A<B<C<A 三元环
+    /// （见函数文档的推导）。新算法必须对**任意输入排列**给出同一结果。
+    /// 三者 cy = 10/22/12：按 y 升序 A(10) → C(12) → B(22)；
+    /// C 与行首 A 差 2 ≤ tol 10 → 同行；B 与 A 差 12 > 10 → 另起一行。
+    /// 故顺序 = 行1 按 x [C(cx40), A(cx60)] + 行2 [B(cx20)]。
+    #[test]
+    fn reading_order_non_transitive_counterexample() {
+        let a = rect(40.0, 0.0, 40.0, 20.0);
+        let b = rect(0.0, 12.0, 40.0, 20.0);
+        let c = rect(20.0, 2.0, 40.0, 20.0);
+        // 六种输入排列都必须得到同一结果（确定性）
+        let perms = [
+            vec![a, b, c], vec![a, c, b], vec![b, a, c],
+            vec![b, c, a], vec![c, a, b], vec![c, b, a],
+        ];
+        for mut boxes in perms {
+            sort_boxes_reading_order(&mut boxes);
+            assert_eq!(boxes[0].0[0], (20.0, 2.0), "行1 左 = C");
+            assert_eq!(boxes[1].0[0], (40.0, 0.0), "行1 右 = A");
+            assert_eq!(boxes[2].0[0], (0.0, 12.0), "行2 = B");
+        }
+    }
+
+    /// BUG-02 回归②：同一行文字被 det 切成多个碎片，各碎片 y 有轻微抖动
+    /// （抗锯齿/描边导致外接框高度不一）。必须严格按 x 从左到右，
+    /// 不能出现「后半句 + 前半句」。
+    #[test]
+    fn reading_order_same_line_fragments_with_y_jitter() {
+        // 「当数字浪潮遇见」+「千年营造智慧」被切成 4 段，y 抖动 ±3
+        let mut boxes = vec![
+            rect(300.0, 21.0, 90.0, 26.0), // 段4（最右）
+            rect(0.0,   18.0, 95.0, 30.0), // 段1（最左）
+            rect(200.0, 23.0, 95.0, 24.0), // 段3
+            rect(100.0, 19.0, 95.0, 28.0), // 段2
+        ];
+        sort_boxes_reading_order(&mut boxes);
+        let xs: Vec<f64> = boxes.iter().map(|b| b.0[0].0).collect();
+        assert_eq!(xs, vec![0.0, 100.0, 200.0, 300.0]);
+    }
+
+    /// BUG-02 回归③：多行 + 行内乱序 + 行间 y 接近，验证不跨行串序。
+    #[test]
+    fn reading_order_multi_line_stable() {
+        let mut boxes = vec![
+            rect(120.0, 40.0, 60.0, 20.0), // 行2 右
+            rect(0.0,   0.0,  60.0, 20.0), // 行1 左
+            rect(120.0, 0.0,  60.0, 20.0), // 行1 右
+            rect(0.0,   40.0, 60.0, 20.0), // 行2 左
+            rect(60.0,  0.0,  60.0, 20.0), // 行1 中
+        ];
+        sort_boxes_reading_order(&mut boxes);
+        let coords: Vec<(f64, f64)> = boxes.iter().map(|b| b.0[0]).collect();
+        assert_eq!(coords, vec![
+            (0.0, 0.0), (60.0, 0.0), (120.0, 0.0),
+            (0.0, 40.0), (120.0, 40.0),
+        ]);
+    }
+
+    /// 排序不得丢框/改分：输出是输入的排列，score 一一对应。
+    #[test]
+    fn reading_order_is_permutation() {
+        let mut boxes = vec![
+            (rect(50.0, 5.0, 30.0, 18.0).0, 0.71),
+            (rect(10.0, 2.0, 30.0, 20.0).0, 0.82),
+            (rect(90.0, 8.0, 30.0, 16.0).0, 0.93),
+        ];
+        let mut scores: Vec<f64> = boxes.iter().map(|b| b.1).collect();
+        scores.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        sort_boxes_reading_order(&mut boxes);
+        let mut after: Vec<f64> = boxes.iter().map(|b| b.1).collect();
+        after.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        assert_eq!(scores, after);
+        assert_eq!(boxes.len(), 3);
+        // 空/单元素不 panic
+        sort_boxes_reading_order(&mut []);
+        let mut one = vec![rect(0.0, 0.0, 10.0, 10.0)];
+        sort_boxes_reading_order(&mut one);
+        assert_eq!(one.len(), 1);
     }
 
     #[test]

@@ -47,7 +47,18 @@ pub fn build_strips(
     wd: &WorkDir,
     mut progress: impl FnMut(f64),
 ) -> Result<(StripSet, StripBuildStats)> {
-    let sample_interval = 1.0 / cfg.fps;
+    // BUG-05 修复：采样间隔必须来自 **M1 实际采样率**，不能用 cfg.fps。
+    //
+    // M1 用 detection.search_fps（默认 3）抽帧，M2 却用 strip.fps（默认 2）
+    // 推导间隔 0.5s，两处脱钩导致：
+    //   · 断句阈值 sample_interval*2 = 1.0s（应为 0.667s）→ 字幕消失近 1s
+    //     仍被当作同句，两句被错误合并；
+    //   · end_t 补 sample_interval = 0.5s（应为 0.333s）→ 每条字幕尾巴
+    //     多挂 0.167s，与下一条重叠后被 M5 单调化推挤，时间轴整体漂移。
+    //
+    // 现在从 frames.json 的时间戳实测推导（相邻帧最小正间隔的中位数），
+    // 与真实抽帧率严格一致；frames 不足时回退 cfg.fps。
+    let sample_interval = measured_sample_interval(frames).unwrap_or(1.0 / cfg.fps);
     let mut sentences: Vec<Sentence> = Vec::new();
     let mut cur: Option<Sentence> = None;
     let mut last_kept: Option<DedupView> = None;
@@ -149,6 +160,23 @@ pub fn build_strips(
 
 fn round3(v: f64) -> f64 { (v * 1000.0).round() / 1000.0 }
 
+/// 从 M1 帧记录实测采样间隔（BUG-05）。
+///
+/// 取**全部相邻帧**（不只字幕帧）时间差的中位数：字幕帧之间有空白间隔，
+/// 只用字幕帧会把间隔高估。中位数对个别丢帧/时间戳抖动稳健。
+/// 帧数不足 2 或间隔非正时返回 None，由调用方回退配置值。
+pub fn measured_sample_interval(frames: &[FrameRecord]) -> Option<f64> {
+    if frames.len() < 2 { return None; }
+    let mut gaps: Vec<f64> = frames.windows(2)
+        .map(|w| w[1].t - w[0].t)
+        .filter(|d| *d > 1e-6)
+        .collect();
+    if gaps.is_empty() { return None; }
+    gaps.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let mid = gaps[gaps.len() / 2];
+    if mid > 1e-6 { Some(mid) } else { None }
+}
+
 /// 等比缩小到 max_w（放大不做，避免模糊）。彩色版。
 fn downscale_rgb(img: RgbImage, max_w: u32) -> RgbImage {
     if max_w == 0 || img.width() <= max_w { return img; }
@@ -165,7 +193,11 @@ fn align_mask(mask: &GrayImage, w: u32, h: u32) -> GrayImage {
 ///
 /// v0.3.0：画布底色改为**中性灰 128**（此前为白 255）。
 /// 原帧是自然画面，白底会在格子边缘制造高对比假边界，可能被 det 误检为文字框；
-/// 中性灰与多数画面亮度接近，边界对比最弱。格内不足部分用该帧边缘像素延展填充。
+/// 中性灰与多数画面亮度接近，边界对比最弱。
+///
+/// N4 修复：小帧右侧/下侧不足部分**保持中性灰**，不再用该帧边缘像素延展。
+/// 边缘延展会把最后一列像素复制成竖条纹，VLM 档多帧混排时容易被识别成假笔画
+/// （onnx 档单帧不受影响）。现在格内只有真实帧内容 + 同色填充，无伪造纹理。
 fn compose_grid(frames: &[RgbImage], cells_per_row: u32) -> (RgbImage, u32, u32) {
     let cols = cells_per_row.max(1).min(frames.len() as u32).max(1);
     let rows = ((frames.len() as u32) + cols - 1) / cols;
@@ -180,12 +212,11 @@ fn compose_grid(frames: &[RgbImage], cells_per_row: u32) -> (RgbImage, u32, u32)
         let c = i as u32 % cols;
         let ox = gap + c * (cw + gap);
         let oy = gap + r * (ch + gap);
-        // 帧小于格尺寸时左上对齐，右侧/下侧用边缘像素延展（避免突兀色块）
-        for y in 0..ch {
-            let sy = y.min(f.height().saturating_sub(1));
-            for x in 0..cw {
-                let sx = x.min(f.width().saturating_sub(1));
-                canvas.put_pixel(ox + x, oy + y, *f.get_pixel(sx, sy));
+        // N4：左上对齐逐像素拷贝真实内容；右侧/下侧留画布底色（中性灰），
+        // 不做任何边缘像素延展，杜绝复制竖条纹形成的假笔画。
+        for y in 0..f.height() {
+            for x in 0..f.width() {
+                canvas.put_pixel(ox + x, oy + y, *f.get_pixel(x, y));
             }
         }
     }
@@ -237,15 +268,51 @@ mod tests {
         assert_eq!(downscale_rgb(small, 960).dimensions(), (320, 40));
     }
 
+    /// N4 回归：不同尺寸帧混排时，不足部分必须是中性灰，不能复制边缘像素
+    /// 形成竖条纹（VLM 档会把条纹误当笔画）。
     #[test]
-    fn grid_edge_extend_no_hard_block() {
-        // 两帧尺寸不同：小帧右侧应由其边缘像素延展，而非中性灰色块
+    fn grid_undersized_frame_padded_with_gray() {
         let big = RgbImage::from_pixel(60, 20, image::Rgb([10, 20, 30]));
-        let small = RgbImage::from_pixel(40, 20, image::Rgb([200, 100, 50]));
+        let small = RgbImage::from_pixel(40, 12, image::Rgb([200, 100, 50]));
         let (canvas, _, cols) = compose_grid(&[big, small], 6);
         assert_eq!(cols, 2);
-        // 第二格起点 ox = 4 + 1*(60+4) = 68；小帧宽 40 → x=68+45 属延展区
-        assert_eq!(canvas.get_pixel(68 + 45, 4 + 10).0, [200, 100, 50]);
+        // 第二格起点 ox = 4 + 1*(60+4) = 68，oy = 4
+        let (ox, oy) = (68u32, 4u32);
+        // 真实内容逐像素保留
+        assert_eq!(canvas.get_pixel(ox, oy).0, [200, 100, 50]);
+        assert_eq!(canvas.get_pixel(ox + 39, oy + 11).0, [200, 100, 50]);
+        // 右侧 padding（x≥40）为中性灰，不再是最后一列的复制条纹
+        assert_eq!(canvas.get_pixel(ox + 45, oy + 10).0, [128, 128, 128]);
+        assert_eq!(canvas.get_pixel(ox + 59, oy + 5).0, [128, 128, 128]);
+        // 下侧 padding（y≥12）同样为中性灰
+        assert_eq!(canvas.get_pixel(ox + 20, oy + 15).0, [128, 128, 128]);
+        // 第一格满尺寸，不留 padding
+        assert_eq!(canvas.get_pixel(4 + 59, 4 + 19).0, [10, 20, 30]);
+        // 分隔区仍是中性灰
+        assert_eq!(canvas.get_pixel(0, 0).0, [128, 128, 128]);
+    }
+
+    /// BUG-05 回归：采样间隔取自 frames 实测（3fps → 0.333s），
+    /// 不受 strip.fps（2fps → 0.5s）影响。
+    #[test]
+    fn sample_interval_from_frames_not_cfg() {
+        let mk = |i: u64, t: f64| FrameRecord {
+            frame_index: i, t, has_subtitle: true, watermark_overlap: false,
+            image: Some(format!("frame_{i:06}.png")), fg_ratio: 0.05,
+        };
+        // 3fps 抽帧，中间有字幕空白（第 3、4 帧缺失）
+        let frames: Vec<FrameRecord> = [0u64, 1, 2, 5, 6, 7, 8]
+            .iter().map(|&i| mk(i, i as f64 / 3.0)).collect();
+        let si = measured_sample_interval(&frames).unwrap();
+        assert!((si - 1.0 / 3.0).abs() < 1e-9, "si={si}");
+        // 断句阈值应为 0.667s 而非旧实现的 1.0s
+        assert!((si * 2.0 - 2.0 / 3.0).abs() < 1e-9);
+        assert!(si * 2.0 < 1.0);
+        // 帧数不足 → None（调用方回退 cfg.fps）
+        assert!(measured_sample_interval(&[]).is_none());
+        assert!(measured_sample_interval(&[mk(0, 0.0)]).is_none());
+        // 时间戳全相同（异常）→ None
+        assert!(measured_sample_interval(&[mk(0, 1.0), mk(1, 1.0)]).is_none());
     }
 
     #[test]

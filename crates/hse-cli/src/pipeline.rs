@@ -36,14 +36,28 @@ pub fn run(cfg: &Config, wd: &WorkDir) -> Result<String> {
     // v0.3.0 加 imgsrc 版本标记：图像链路由二值掩码改为彩色原帧，
     // 旧工作目录的 cleared_text_images 是掩码、无 source_frames，
     // 必须强制重跑 M1+，否则会把掩码当原帧喂给 OCR（静默劣化）。
+    //
+    // rgb-v4（BUG-01/04/06/07 修复）：
+    //   · ROI 色度对齐 + crop exact=1 + 显式 scale 目标 → 落盘图像不再斜切/错位；
+    //   · 探测帧换算分母改用实际宽度 → 窄视频 ROI 位置修正；
+    //   · bg_fps 去掉下限 clamp → 长视频背景模型覆盖全片。
+    // rgb-v5（次要问题 N1/N2/N5 修复）：
+    //   · 水印判定改为「带外前景为主」+ 抑制只作用于字幕带外行 → 首尾字不再被抹；
+    //   · 帧时间戳契约显式化 + 帧数自洽告警（CFR 网格）。
+    // v4 及更早工作目录里的 source_frames/strips/grids 均为旧启发式产物，
+    // 必须整链重跑，不能复用（否则 OCR 仍在读边缘被抹/带条纹的图）。
     let det_hash = format!(
-        "imgsrc=rgb-v3;roi={:?};sfps={};pad={};minh={};pw={}",
+        "imgsrc=rgb-v5;roi={:?};sfps={};pad={};minh={};pw={}",
         cfg.detection.roi, cfg.detection.search_fps, cfg.detection.roi_padding,
         cfg.detection.min_band_height, cfg.detection.probe_frame_width,
     );
+    // BUG-05：strip.fps 不再参与时间轴计算（采样间隔改由 frames.json 实测推导），
+    // 从指纹里移除，避免用户调它却触发无意义的 M2+ 重跑。
+    // fg-masked-v5（N4 修复）：compose_grid 不再用边缘像素延展填充小帧，
+    // 条带图像内容变化，旧 strips/grids 必须重跑。
     let strip_hash = format!(
-        "dedup=fg-masked-v3;sfps={};ph={};ssim={};cells={};mw={};mf={}",
-        cfg.strip.fps, cfg.strip.phash_threshold, cfg.strip.ssim_threshold,
+        "dedup=fg-masked-v5;timing=measured-v1;ph={};ssim={};cells={};mw={};mf={}",
+        cfg.strip.phash_threshold, cfg.strip.ssim_threshold,
         cfg.strip.cells_per_row, cfg.strip.max_ocr_image_width, cfg.strip.max_frames_per_strip,
     );
     let hash = format!(
@@ -62,6 +76,25 @@ pub fn run(cfg: &Config, wd: &WorkDir) -> Result<String> {
         mf.warn("配置变化，已重置受影响阶段的缓存重新执行")?;
     }
 
+    // BUG-04：ROI 候选的坐标换算依赖 M0 探测帧的实际宽度。
+    // check_config_hash 的 detect_hash 只重置 M1–M6，**不重置 M0**，
+    // 于是旧工作目录里的 roi_candidates.json 仍是按错误分母算出的错位候选。
+    // 这里在指纹版本推进时显式失效 M0，让候选与元数据一并重算。
+    //
+    // 仅对**已有**工作目录生效：全新任务的 manifest 里 M0 本就是 pending，
+    // 无需重置，也不该给用户抛一条无意义的告警。
+    // N1~N5 修复均不改变 M0 的探测帧与 ROI 候选，故预检版本保持 rgb-v4：
+    // 已有 v4 目录跳过 M0、只重跑 M1+；更早的目录仍由上面的分支失效 M0。
+    const PREFLIGHT_VER: &str = "rgb-v4";
+    if mf.preflight_ver.is_none() && mf.is_done(Stage::M0) {
+        mf.invalidate_from(Stage::M0);
+        mf.warn("预检版本推进（ROI 换算/色度对齐修复），已重置 M0+ 重算候选与图像")?;
+    }
+    if mf.preflight_ver.as_deref() != Some(PREFLIGHT_VER) {
+        mf.preflight_ver = Some(PREFLIGHT_VER.to_string());
+        mf.save()?;
+    }
+
     // ---- M0 预检 ----
     let meta: VideoMeta = if mf.is_done(Stage::M0) && wd.video_meta().is_file() {
         wd.load_json(&wd.video_meta())?
@@ -75,17 +108,23 @@ pub fn run(cfg: &Config, wd: &WorkDir) -> Result<String> {
             Some((m.width, m.height)),
         ).map_err(|e| { let _ = mf.fail(Stage::M0, &e.to_string()); e })?;
         let gray: Vec<_> = probes.iter().map(|(_, g, _)| g.clone()).collect();
-        let scale = m.width as f64 / cfg.detection.probe_frame_width as f64;
+        // BUG-04 修复：换算分母用**探测帧实际宽度**，不是配置值。
+        // 视频宽 < probe_frame_width 时抽帧「只缩不涨」，实际宽就是视频宽；
+        // 旧实现用配置值作分母得到 scale<1，把候选带 y/height 反向压缩。
+        let probe_w = hse_video::decode::probe_frame_width(m.width, cfg.detection.probe_frame_width);
+        let scale = m.width as f64 / probe_w as f64;
         let min_h_probe = (cfg.detection.min_band_height as f64 / scale).ceil().max(2.0) as u32;
         let candidates = hse_detect::probe_band(&gray, min_h_probe);
-        let scaled: Vec<Roi> = candidates.iter().map(|c| {
+        let scaled: Vec<Roi> = candidates.iter().filter_map(|c| {
             let r = &c.roi;
-            Roi {
+            let raw = Roi {
                 x: 0,
                 y: (r.y as f64 * scale) as u32,
                 width: m.width,
                 height: ((r.height as f64 * scale) as u32).max(1),
-            }.pad(cfg.detection.roi_padding, m.width, m.height)
+            }.pad(cfg.detection.roi_padding, m.width, m.height);
+            // BUG-01/07：候选 ROI 统一色度对齐，落盘值即 ffmpeg 实际裁剪值
+            raw.clamp_to(m.width, m.height)?.align_chroma()
         }).collect();
         wd.save_json(&wd.preflight().join("roi_candidates.json"), &scaled)?;
         mf.finish(Stage::M0, "video.meta.json")?;
@@ -95,7 +134,11 @@ pub fn run(cfg: &Config, wd: &WorkDir) -> Result<String> {
     // 软字幕短路（FR-M0-01）
     if meta.has_soft_sub {
         let out_srt = wd.output().join("subtitles.srt");
-        hse_video::export_soft_sub(video, 0, &out_srt)?;
+        // BUG-03：用真实 ffmpeg 流序号，不能写死 0 ——
+        // 若首条 subtitle 是 PGS/DVD 图形字幕，`-map 0:s:0` 会命中它，
+        // `-c:s srt` 无法转换，导出失败或产出空 SRT。
+        let idx = meta.subtitle_streams.first().map(|s| s.index).unwrap_or(0);
+        hse_video::export_soft_sub(video, idx, &out_srt)?;
         for s in [Stage::M1, Stage::M2, Stage::M3, Stage::M4, Stage::M5, Stage::M6] {
             mf.skip(s, "软字幕直接导出")?;
         }
@@ -209,14 +252,23 @@ pub fn run(cfg: &Config, wd: &WorkDir) -> Result<String> {
 }
 
 /// ROI 决策：用户配置 > M0 候选第一名。
+///
+/// BUG-01/07：两条来源都必须经 `align_chroma()` —— 用户手选框（GUI 拖拽 /
+/// CLI 配置）与旧工作目录里的候选都可能是奇数坐标/尺寸。虽然 decode 侧
+/// 已用 `crop ... exact=1` 保证名义值==实际输出，但对齐到偶数仍是必要的：
+/// ① 与 yuv420p 色度平面天然对齐，避免半像素色度偏移（BUG-07）；
+/// ② 让 roi.json 记录的值与任何 ffmpeg 版本下的裁剪结果都一致。
 fn resolve_roi(cfg: &Config, meta: &VideoMeta, wd: &WorkDir) -> Result<Option<Roi>> {
     if let Some(r) = cfg.detection.roi {
-        return Ok(r.clamp_to(meta.width, meta.height));
+        return Ok(r.clamp_to(meta.width, meta.height).and_then(|c| c.align_chroma()));
     }
     let cand_path = wd.preflight().join("roi_candidates.json");
     if cand_path.is_file() {
         let cands: Vec<Roi> = wd.load_json(&cand_path)?;
-        return Ok(cands.into_iter().next());
+        // 旧缓存里的候选可能未对齐（v0.3.0 及更早），此处兜底再对齐一次
+        return Ok(cands.into_iter().next()
+            .and_then(|c| c.clamp_to(meta.width, meta.height))
+            .and_then(|c| c.align_chroma()));
     }
     Ok(None)
 }

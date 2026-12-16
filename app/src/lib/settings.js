@@ -85,9 +85,9 @@ export const SETTING_DEFS = [
   },
   // ---- 条带/去重 ----
   {
-    key: "stripFps", group: "strip", label: "条带采样帧率(fps)", type: "number",
+    key: "stripFps", group: "strip", label: "条带采样帧率(fps，兜底)", type: "number",
     default: 2, min: 0.5, max: 15, step: 0.5,
-    help: "字幕起止时间的分辨率。调高→时间轴更精准（尤其短句），条带数量与识别耗时增加。建议 ≤ 检测采样帧率。",
+    help: "仅在检测帧记录缺失/异常时用作时间轴兜底。正常情况下字幕起止时间由「检测采样帧率」的实际抽帧间隔决定，本项不生效——要调时间轴精度请改上面的检测采样帧率。",
   },
   {
     key: "phashThreshold", group: "strip", label: "去重感知哈希阈值", type: "number",

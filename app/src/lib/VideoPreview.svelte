@@ -249,7 +249,7 @@
         {#if playing}<div class="playing-tip">播放中 · 暂停后可框选</div>{/if}
       </div>
     {:else}
-      <div class="placeholder">请先选择视频文件</div>
+      <div class="placeholder">将视频文件拖到此处，或点击右上角「选择视频」</div>
     {/if}
   </div>
 

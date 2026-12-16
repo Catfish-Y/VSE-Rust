@@ -2,13 +2,25 @@
   import { invoke } from "@tauri-apps/api/core";
   import { listen } from "@tauri-apps/api/event";
   import { open } from "@tauri-apps/plugin-dialog";
+  import { getCurrentWebview } from "@tauri-apps/api/webview";
   import VideoPreview from "./lib/VideoPreview.svelte";
   import ProgressPanel from "./lib/ProgressPanel.svelte";
   import ResultView from "./lib/ResultView.svelte";
   import SettingsModal from "./lib/SettingsModal.svelte";
   import { loadSettings, toSettingsArg } from "./lib/settings.js";
 
+  // 与 tauri.conf.json / Cargo.toml 的版本号保持同步
+  const APP_VERSION = "0.3.1";
+  // 与 scripts/build-ffmpeg.sh 的容器白名单对应；文件选择框与拖放共用同一份校验
+  const VIDEO_EXTS = [
+    "mp4", "m4v", "mov", "mkv", "webm", "avi", "flv", "ts",
+    "m2ts", "mts", "mpg", "mpeg", "wmv", "asf", "rm", "rmvb",
+  ];
+
   let videoPath = $state("");
+  let dragActive = $state(false);
+  let dragHint = $state("");
+  let dragRejected = $state(false);
   let probe = $state(null);
   let probing = $state(false);
   let roi = $state(null);
@@ -44,20 +56,65 @@
     return () => { un.then((f) => f()); };
   });
 
+  // 主界面拖放选片（Tauri v2 原生拖放事件；HTML5 drop 拿不到本地绝对路径，
+  // 必须由 webview 层给 paths）。dragDropEnabled 在 tauri.conf.json 显式开启。
+  $effect(() => {
+    const un = getCurrentWebview().onDragDropEvent((ev) => {
+      const p = ev.payload;
+      if (p.type === "enter") {
+        dragActive = true;
+        dragHint = validateDrop(p.paths);
+        dragRejected = !!dragHint;
+      } else if (p.type === "leave") {
+        dragActive = false;
+        dragHint = "";
+        dragRejected = false;
+      } else if (p.type === "drop") {
+        const err = validateDrop(p.paths);
+        dragActive = false;
+        dragHint = "";
+        dragRejected = false;
+        if (err) { errorMsg = err; return; }
+        selectVideo(p.paths[0]);
+      }
+    }).catch(() => null); // 纯浏览器 dev（无 Tauri 运行时）静默降级
+    return () => { un.then((f) => f?.()); };
+  });
+
+  function fileExt(path) {
+    const name = String(path).split(/[\\\/]/).pop() || "";
+    const i = name.lastIndexOf(".");
+    return i > 0 ? name.slice(i + 1).toLowerCase() : "";
+  }
+
+  function validateDrop(paths) {
+    if (paths.length !== 1) return "一次只能拖入 1 个视频文件";
+    const ext = fileExt(paths[0]);
+    if (!VIDEO_EXTS.includes(ext)) {
+      return `不支持的文件类型${ext ? `（.${ext}）` : ""}，请拖入视频文件`;
+    }
+    return "";
+  }
+
+  // 文件选择框与拖放共用的选片入口：重置所有下游状态后重新预检
+  async function selectVideo(path) {
+    if (!path) return;
+    if (busy) { errorMsg = "任务处理中，请等待完成后再切换视频"; return; }
+    videoPath = path;
+    probe = null;
+    roi = null;
+    manifest = null;
+    taskId = "";
+    errorMsg = "";
+    await doProbe();
+  }
+
   async function pickVideo() {
     const sel = await open({
       multiple: false,
-      filters: [{ name: "视频", extensions: ["mp4", "mkv", "avi", "mov", "flv", "ts", "webm"] }],
+      filters: [{ name: "视频", extensions: VIDEO_EXTS }],
     });
-    if (sel) {
-      videoPath = sel;
-      probe = null;
-      roi = null;
-      manifest = null;
-      taskId = "";
-      errorMsg = "";
-      await doProbe();
-    }
+    if (sel) await selectVideo(sel);
   }
 
   async function doProbe() {
@@ -127,7 +184,7 @@
   <div class="brand">
     <span class="logo">HSE</span>
     <span>视频硬字幕提取</span>
-    <span class="muted ver">v0.2.0 · Rust · 离线</span>
+    <span class="muted ver">v{APP_VERSION} · Rust · 离线</span>
   </div>
   <div class="head-actions">
     <button class="secondary" onclick={() => (settingsOpen = true)}>⚙ 设置</button>
@@ -212,6 +269,18 @@
   </aside>
 </main>
 
+{#if dragActive}
+  <div class="drop-overlay" class:rejected={dragRejected}>
+    <div class="drop-card">
+      <div class="drop-icon">{dragRejected ? "×" : "↓"}</div>
+      <div class="drop-title">{dragRejected ? "无法选择该文件" : "松开以选择视频"}</div>
+      <div class="drop-sub">
+        {dragHint || "支持 mp4 / mkv / avi / mov / flv / ts / webm 等常见视频格式"}
+      </div>
+    </div>
+  </div>
+{/if}
+
 <SettingsModal bind:open={settingsOpen} bind:settings />
 
 <style>
@@ -241,4 +310,19 @@
   .start-row { margin-top: 16px; }
   .start-row button { width: 100%; padding: 10px; }
   .err-box { color: var(--err); border-color: var(--err); }
+  /* 拖放反馈：pointer-events:none 保证不拦截 webview 层的原生 drop 事件 */
+  .drop-overlay {
+    position: fixed; inset: 8px; z-index: 50; pointer-events: none;
+    display: flex; align-items: center; justify-content: center;
+    background: rgba(15, 23, 42, .82);
+    border: 3px dashed var(--accent); border-radius: 12px;
+  }
+  .drop-overlay.rejected { border-color: var(--err); }
+  .drop-card { text-align: center; padding: 24px 36px; }
+  .drop-icon {
+    font-size: 46px; line-height: 1; color: var(--accent2); margin-bottom: 12px;
+  }
+  .rejected .drop-icon { color: var(--err); }
+  .drop-title { font-size: 20px; font-weight: 600; }
+  .drop-sub { color: var(--muted); font-size: 13px; margin-top: 8px; }
 </style>

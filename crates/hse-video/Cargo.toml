@@ -10,3 +10,5 @@ hse-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 image.workspace = true
+# N5：FrameReader::reap 的帧数自洽告警需要 tracing
+tracing.workspace = true

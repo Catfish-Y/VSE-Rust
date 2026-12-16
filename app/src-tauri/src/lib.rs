@@ -21,7 +21,14 @@ pub struct RoiArg {
 }
 
 impl From<RoiArg> for Roi {
-    fn from(r: RoiArg) -> Self { Roi { x: r.x, y: r.y, width: r.width, height: r.height } }
+    /// BUG-01/07：前端拖拽框选产出的是任意像素坐标（含奇数）。
+    /// 这里统一色度对齐，保证 roi.json / ffmpeg crop / rawvideo 帧字节数
+    /// 三者一致。对齐后过小时保留原值，由下游 clamp_to + align_chroma
+    /// 统一判空（避免在转换层静默丢用户选区）。
+    fn from(r: RoiArg) -> Self {
+        let raw = Roi { x: r.x, y: r.y, width: r.width, height: r.height };
+        raw.align_chroma().unwrap_or(raw)
+    }
 }
 
 #[derive(Default)]
@@ -71,14 +78,21 @@ async fn probe_video(video: String) -> Result<ProbeResult, String> {
                 frames.push(f);
             }
         }
-        let scale = meta.width as f64 / 960.0;
+        // BUG-04：换算分母用探测帧**实际宽度**（抽帧只缩不涨），
+        // 否则窄视频（宽 <960）会得到 scale<1，把候选带反向压缩到错误位置。
+        let probe_w = hse_video::decode::probe_frame_width(meta.width, 960);
+        let scale = meta.width as f64 / probe_w as f64;
         let cands = hse_detect::probe_band(&frames, (24.0 / scale).ceil().max(2.0) as u32);
-        let rois: Vec<Roi> = cands.iter().map(|c| Roi {
-            x: 0,
-            y: (c.roi.y as f64 * scale) as u32,
-            width: meta.width,
-            height: ((c.roi.height as f64 * scale) as u32).max(1),
-        }.pad(8, meta.width, meta.height)).collect();
+        // BUG-01/07：候选 ROI 统一 clamp + 色度对齐后再返回前端
+        let rois: Vec<Roi> = cands.iter().filter_map(|c| {
+            let raw = Roi {
+                x: 0,
+                y: (c.roi.y as f64 * scale) as u32,
+                width: meta.width,
+                height: ((c.roi.height as f64 * scale) as u32).max(1),
+            }.pad(8, meta.width, meta.height);
+            raw.clamp_to(meta.width, meta.height)?.align_chroma()
+        }).collect();
 
         let mut jpeg = Vec::new();
         image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 80)

@@ -81,6 +81,14 @@ pub struct Manifest {
     /// 条带参数指纹（去重阈值 / 代表帧数等），失配重置 M2–M6。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub strip_hash: Option<String>,
+    /// 预检产物版本标记（BUG-04）。
+    ///
+    /// `detect_hash` 失配只重置 M1–M6，**不含 M0**，所以 M0 产出的
+    /// `roi_candidates.json` 会跨版本复用。当候选坐标的换算规则本身
+    /// 被修正时（如 v0.3.0 的探测帧宽度分母错误），必须显式失效 M0，
+    /// 否则修复后的 M1 仍会读到旧的错位候选。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preflight_ver: Option<String>,
     #[serde(skip)]
     path: PathBuf,
     #[serde(skip)]
@@ -109,6 +117,7 @@ impl Manifest {
                 config_hash: None,
                 detect_hash: None,
                 strip_hash: None,
+                preflight_ver: None,
                 path: path.to_path_buf(),
                 stage_start: BTreeMap::new(),
             }
@@ -212,21 +221,34 @@ impl Manifest {
         let changed = reset_from.is_some()
             || self.config_hash.is_none() || self.detect_hash.is_none() || self.strip_hash.is_none();
         if let Some(from) = reset_from {
-            for s in Stage::ALL.iter().skip(from) {
-                let st = self.stages.entry(s.as_str().to_string()).or_default();
-                st.status = StageStatus::Pending;
-                st.progress = None;
-                st.output = None;
-                st.error = None;
-                st.elapsed_ms = None;
-            }
-            self.status = "pending".into();
+            self.reset_stages(from);
         }
         self.config_hash = Some(hash.to_string());
         self.detect_hash = Some(detect_hash.to_string());
         self.strip_hash = Some(strip_hash.to_string());
         if changed { self.save()?; }
         Ok(reset_from.is_some())
+    }
+
+    /// 把 `from`（Stage::ALL 的下标，0=M0）及之后的阶段重置为 pending。
+    /// 不落盘，由调用方决定保存时机。
+    fn reset_stages(&mut self, from: usize) {
+        for s in Stage::ALL.iter().skip(from) {
+            let st = self.stages.entry(s.as_str().to_string()).or_default();
+            st.status = StageStatus::Pending;
+            st.progress = None;
+            st.output = None;
+            st.error = None;
+            st.elapsed_ms = None;
+        }
+        self.status = "pending".into();
+    }
+
+    /// 显式失效某阶段及其后续（BUG-04：M0 不在 detect_hash 的重置范围内，
+    /// 预检产物版本推进时需要单独失效）。**不落盘**，由调用方 save()。
+    pub fn invalidate_from(&mut self, stage: Stage) {
+        let from = Stage::ALL.iter().position(|s| *s == stage).unwrap_or(0);
+        self.reset_stages(from);
     }
 
     pub fn warn(&mut self, msg: impl Into<String>) -> Result<()> {
@@ -274,6 +296,67 @@ mod tests {
         // 检测参数失配 → 重置 M1+
         assert!(m.check_config_hash("grid=off;rt=onnx", "d2", "s2").unwrap());
         assert_eq!(m.status_of(Stage::M1), StageStatus::Pending);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// BUG-04 回归：detect_hash 失配**不会**重置 M0，所以旧工作目录里
+    /// 按错误分母算出的 roi_candidates.json 会被继续复用。
+    /// invalidate_from(M0) 必须能把 M0 及其后续全部打回 pending。
+    #[test]
+    fn invalidate_from_m0_covers_preflight() {
+        let dir = std::env::temp_dir().join(format!("hse_inval_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("manifest.json");
+        let mut m = Manifest::load_or_create(&p, "t2", "a.mp4").unwrap();
+        for s in Stage::ALL {
+            m.start(s).unwrap();
+            m.finish(s, "out").unwrap();
+        }
+        m.check_config_hash("h", "d1", "s1").unwrap();
+        // 检测指纹变化：M1+ 重置，M0 仍 Done —— 这正是缺陷所在
+        assert!(m.check_config_hash("h", "d2", "s1").unwrap());
+        assert_eq!(m.status_of(Stage::M0), StageStatus::Done);
+        assert_eq!(m.status_of(Stage::M1), StageStatus::Pending);
+        // 显式失效 M0
+        m.invalidate_from(Stage::M0);
+        m.save().unwrap();
+        for s in Stage::ALL {
+            assert_eq!(m.status_of(s), StageStatus::Pending, "{} 应被重置", s.as_str());
+        }
+        assert_eq!(m.status, "pending");
+        // 从中间阶段失效：前序保留
+        m.start(Stage::M0).unwrap();
+        m.finish(Stage::M0, "video.meta.json").unwrap();
+        m.start(Stage::M1).unwrap();
+        m.finish(Stage::M1, "detection/frames.json").unwrap();
+        m.invalidate_from(Stage::M2);
+        assert_eq!(m.status_of(Stage::M0), StageStatus::Done);
+        assert_eq!(m.status_of(Stage::M1), StageStatus::Done);
+        assert_eq!(m.status_of(Stage::M2), StageStatus::Pending);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// preflight_ver 缺省字段兼容旧 manifest（serde default）。
+    #[test]
+    fn preflight_ver_defaults_and_persists() {
+        let dir = std::env::temp_dir().join(format!("hse_pfver_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("manifest.json");
+        let mut m = Manifest::load_or_create(&p, "t3", "a.mp4").unwrap();
+        assert!(m.preflight_ver.is_none());
+        m.preflight_ver = Some("rgb-v4".into());
+        m.save().unwrap();
+        let re = Manifest::load_or_create(&p, "t3", "a.mp4").unwrap();
+        assert_eq!(re.preflight_ver.as_deref(), Some("rgb-v4"));
+        // 旧格式（无该字段）也能加载
+        let txt = std::fs::read_to_string(&p).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&txt).unwrap();
+        assert!(v.get("preflight_ver").is_some());
+        let mut legacy = v.clone();
+        legacy.as_object_mut().unwrap().remove("preflight_ver");
+        std::fs::write(&p, serde_json::to_string(&legacy).unwrap()).unwrap();
+        let old = Manifest::load_or_create(&p, "t3", "a.mp4").unwrap();
+        assert!(old.preflight_ver.is_none());
         std::fs::remove_dir_all(&dir).ok();
     }
 
