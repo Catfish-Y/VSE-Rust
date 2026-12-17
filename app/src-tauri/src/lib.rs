@@ -84,7 +84,8 @@ pub struct TaskStatus {
 fn err_str(e: impl std::fmt::Display) -> String { e.to_string() }
 
 /// M0 预检：元数据 + ROI 候选 + 首帧预览（不跑全流水线）。
-/// `decode_device` 为设置中心的解码方式（cpu / gpu / GPU 名称），预检抽帧同样遵循。
+/// `decode_device` 参数仅为接口兼容保留：预检的 seek 抽帧在 hse-video 内部固定走
+/// CPU（每次新起 ffmpeg 初始化 D3D11 设备对少量帧不划算，实测 4K M0 GPU 19s vs CPU 7s）。
 #[tauri::command]
 async fn probe_video(video: String, decode_device: Option<String>) -> Result<ProbeResult, String> {
     tauri::async_runtime::spawn_blocking(move || {

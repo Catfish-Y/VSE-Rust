@@ -1,0 +1,75 @@
+--- a/libavfilter/vf_scale_d3d11.c
++++ b/libavfilter/vf_scale_d3d11.c
+@@ -57,6 +57,8 @@
+     int inputWidth, inputHeight;
+     DXGI_FORMAT input_format;
+     DXGI_FORMAT output_format;
++    ///< Source crop rectangle in input pixels (crop_w/h <= 0 = full frame).
++    int crop_x, crop_y, crop_w, crop_h;
+ } ScaleD3D11Context;
+ 
+ static av_cold int scale_d3d11_init(AVFilterContext *ctx) {
+@@ -141,6 +143,35 @@
+         return AVERROR_EXTERNAL;
+     }
+ 
++    ///< HSE patch: restrict the source rectangle so VPP crops instead of scaling
++    ///< the whole frame (crop_w/h <= 0 mean the whole input frame).
++    if (s->crop_w <= 0) s->crop_w = s->inputWidth;
++    if (s->crop_h <= 0) s->crop_h = s->inputHeight;
++    if (s->crop_x < 0 || s->crop_y < 0 || s->crop_w <= 0 || s->crop_h <= 0 ||
++        s->crop_x + s->crop_w > s->inputWidth || s->crop_y + s->crop_h > s->inputHeight) {
++        av_log(ctx, AV_LOG_ERROR, "Invalid crop rectangle (%d,%d %dx%d) for input %dx%d\n",
++               s->crop_x, s->crop_y, s->crop_w, s->crop_h, s->inputWidth, s->inputHeight);
++        return AVERROR(EINVAL);
++    }
++    {
++        ID3D11VideoContext *videoContext = NULL;
++        RECT srcRect = {
++            .left   = s->crop_x,
++            .top    = s->crop_y,
++            .right  = s->crop_x + s->crop_w,
++            .bottom = s->crop_y + s->crop_h,
++        };
++        hr = s->context->lpVtbl->QueryInterface(s->context, &IID_ID3D11VideoContext, (void **)&videoContext);
++        if (FAILED(hr)) {
++            av_log(ctx, AV_LOG_ERROR, "Failed to get D3D11 video context interface: HRESULT 0x%lX\n", hr);
++            return AVERROR_EXTERNAL;
++        }
++        videoContext->lpVtbl->VideoProcessorSetStreamSourceRect(videoContext, s->processor, 0, TRUE, &srcRect);
++        videoContext->lpVtbl->Release(videoContext);
++    }
++    av_log(ctx, AV_LOG_VERBOSE, "D3D11 video processor crop: (%d,%d) %dx%d -> %dx%d\n",
++           s->crop_x, s->crop_y, s->crop_w, s->crop_h, s->width, s->height);
++
+     av_log(ctx, AV_LOG_VERBOSE, "D3D11 video processor successfully configured\n");
+     return 0;
+ }
+@@ -373,10 +404,12 @@
+     frames_ctx->sw_format = s->format;
+     frames_ctx->width = s->width;
+     frames_ctx->height = s->height;
+-    frames_ctx->initial_pool_size = 10;
+-
+-    if (ctx->extra_hw_frames > 0)
+-        frames_ctx->initial_pool_size += ctx->extra_hw_frames;
++    ///< HSE patch: D3D11 rejects NV12/P010 texture arrays (ArraySize > 1) with
++    ///< RENDER_TARGET bind flag (CreateTexture2D -> E_INVALIDARG on Intel and
++    ///< NVIDIA), which made the upstream filter fail to initialize. Use a
++    ///< single-slice texture; downstream (hwdownload) consumes each frame
++    ///< immediately, so one slice in flight is sufficient.
++    frames_ctx->initial_pool_size = 1;
+ 
+     AVD3D11VAFramesContext *frames_hwctx = frames_ctx->hwctx;
+     frames_hwctx->MiscFlags = 0;
+@@ -436,6 +469,10 @@
+     { "width",  "Output video width",  OFFSET(w_expr), AV_OPT_TYPE_STRING, {.str = "iw"}, .flags = FLAGS },
+     { "height", "Output video height", OFFSET(h_expr), AV_OPT_TYPE_STRING, {.str = "ih"}, .flags = FLAGS },
+     { "format", "Output video pixel format", OFFSET(format), AV_OPT_TYPE_PIXEL_FMT, { .i64 = AV_PIX_FMT_NONE }, INT_MIN, INT_MAX, .flags=FLAGS },
++    { "crop_x", "Source crop X offset", OFFSET(crop_x), AV_OPT_TYPE_INT, {.i64 = 0}, 0, INT_MAX, .flags = FLAGS },
++    { "crop_y", "Source crop Y offset", OFFSET(crop_y), AV_OPT_TYPE_INT, {.i64 = 0}, 0, INT_MAX, .flags = FLAGS },
++    { "crop_w", "Source crop width (0 = full input width)", OFFSET(crop_w), AV_OPT_TYPE_INT, {.i64 = 0}, 0, INT_MAX, .flags = FLAGS },
++    { "crop_h", "Source crop height (0 = full input height)", OFFSET(crop_h), AV_OPT_TYPE_INT, {.i64 = 0}, 0, INT_MAX, .flags = FLAGS },
+     { NULL }
+ };
+ 

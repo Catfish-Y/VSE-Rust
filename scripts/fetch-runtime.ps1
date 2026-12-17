@@ -4,7 +4,7 @@
 
 .DESCRIPTION
 CI、Release 与本地资产准备共用此脚本。清单见 scripts/runtime.psd1（唯一事实来源）。
-默认只从本仓库自托管镜像 Release（deps-v1）下载抽取后的精简归档并校验：
+默认只从本仓库自托管镜像 Release（deps-v2）下载抽取后的精简归档并校验：
   · ort      : onnxruntime.dll + ONNXRUNTIME_LICENSE
   · directml : DirectML.dll + DIRECTML_LICENSE
 不再每次请求 GitHub Releases / NuGet；上游原始包仅由 deps.yml 首次引导使用。
@@ -148,7 +148,7 @@ if ($pending.Count -gt 0) {
     $extract = Join-Path $stage 'x'
     $url = "$($m.MirrorBaseUrl)/$([string]$entry.Zip)"
     if (-not (Get-RemoteFile -Url $url -OutFile $zip -Name ([string]$entry.Zip))) {
-        throw "$label 镜像归档下载失败: $url（请确认 deps-v1 Release 已发布）"
+        throw "$label 镜像归档下载失败: $url（请确认 $($m.MirrorTag) Release 已发布）"
     }
     if (-not (Test-Asset -Path $zip -Size ([long]$entry.ZipSize) -Sha256 ([string]$entry.ZipSha256))) {
         $len = (Get-Item $zip).Length

@@ -24,7 +24,7 @@ export const SETTING_DEFS = [
     key: "onnxGpuName", group: "hardware", label: "使用哪块显卡", type: "gpu",
     default: "",
     dynamic: true, // 选项运行时从 list_gpus 获取，不写死
-    help: "列出本机可用显卡的名称供选择（多显卡机器建议选独立显卡，速度更快）。留空=自动选第一块可用显卡。所选显卡不可用时自动回退，不影响结果精度。",
+    help: "列出本机可用显卡的名称供选择（多显卡机器可分别尝试，实际速度因显卡解码器/驱动而异）。留空=自动选第一块可用显卡。所选显卡不可用时自动回退，不影响结果精度。",
   },
   {
     key: "onnxIntraThreads", group: "hardware", label: "CPU 推理线程数", type: "number",
@@ -37,7 +37,7 @@ export const SETTING_DEFS = [
     key: "decodeDevice", group: "hardware", label: "视频解码方式", type: "decode",
     default: "cpu",
     dynamic: true,
-    help: "CPU：软件解码（默认，兼容性最好）。GPU：经 D3D11VA 硬件解码（支持 H.264/HEVC/VP9/MPEG-2/VC-1/WMV3），可降低高分辨率视频的解码开销。不支持的编码、显卡或视频会自动回退 CPU，输出结果与 CPU 解码一致；多显卡可选具体设备，默认第一块可用显卡。",
+    help: "CPU：软件解码（默认，兼容性最好）。GPU：经 D3D11VA 硬件解码（支持 H.264/HEVC/VP9/MPEG-2/VC-1/WMV3），在 GPU 侧完成检测抽帧与字幕区域裁剪后只回读小图，仅对 M1 检测生效（M0 探测帧与预览抽帧固定用 CPU，避免每次初始化 GPU 设备反而更慢）。不支持的编码、显卡或硬解失败会自动回退 CPU，时间轴与 CPU 解码一致（像素可能有 ≤1 灰阶级差异）。",
   },
   // ---- 识别精度/速度 ----
   {

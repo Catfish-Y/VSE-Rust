@@ -12,7 +12,9 @@
 # 组件白名单严格对齐 HSE 实际调用（crates/hse-video）：
 #   - ffprobe -print_format json -show_streams -show_format   → 常见容器 demuxer + parser
 #   - ffmpeg -vf fps,crop,scale,format=rgb24|gray -f rawvideo pipe:1  → 视频解码 + swscale + rawvideo muxer
-#   - ffmpeg -hwaccel d3d11va -hwaccel_device N ...            → D3D11VA 硬件解码（GPU 模式）
+#   - ffmpeg -hwaccel d3d11va -hwaccel_device N -hwaccel_output_format d3d11
+#            -vf fps=F,scale_d3d11=...:crop_x=..,hwdownload,format=nv12,...
+#                                                            → GPU 侧 fps/裁剪 + 回读 + CPU 滤镜（GPU 模式）
 #   - ffmpeg -map 0:s:N -c:s srt out.srt                      → 文字字幕解码器 + subrip 编码器 + srt muxer
 # 其余（编码器、网络协议、设备、滤镜特效、ffplay）全部关闭。
 #
@@ -86,6 +88,22 @@ unpack "$work/downloads/ffmpeg-${FFMPEG_VERSION}.tar.xz" "$work/src/ffmpeg"
 unpack "$work/downloads/dav1d-${DAV1D_VERSION}.tar.xz" "$work/src/dav1d"
 unpack "$work/downloads/zlib-${ZLIB_VERSION}.tar.gz"   "$work/src/zlib"
 unpack "$work/downloads/bzip2-${BZIP2_VERSION}.tar.gz" "$work/src/bzip2"
+
+# ── 1b. HSE 补丁：scale_d3d11 裁剪参数 + 单 slice 输出池 ─────────────────────
+# 上游 9.1 的 scale_d3d11 输出池用 Texture2D 数组（ArraySize=10），而 D3D11 对
+# NV12/P010 数组 + RENDER_TARGET 一律返回 E_INVALIDARG（Intel/NVIDIA 均失败），
+# 滤镜初始化即报 "Could not create the texture"；同时它没有裁剪参数。
+# 补丁让 VPP 使用单 slice 纹理并支持 crop_x/crop_y/crop_w/crop_h 源矩形裁剪，
+# 供 HSE 在 GPU 侧只回读字幕 ROI。补丁同时是 LGPL 要求的修改源码/说明。
+ffmpeg_patch="$root/scripts/patches/ffmpeg-scale-d3d11-hse.patch"
+if [ -f "$ffmpeg_patch" ]; then
+  say "应用 HSE FFmpeg 补丁"
+  if patch -p1 -d "$work/src/ffmpeg" --dry-run -R -sf < "$ffmpeg_patch" >/dev/null 2>&1; then
+    echo "  [ok ] 补丁已应用"
+  else
+    patch -p1 -d "$work/src/ffmpeg" < "$ffmpeg_patch"
+  fi
+fi
 
 # ── 2. 工具链 ───────────────────────────────────────────────────────────────
 say "准备交叉工具链"
@@ -233,7 +251,8 @@ bsfs=(h264_mp4toannexb hevc_mp4toannexb extract_extradata vp9_superframe_split)
 # （libavfilter/Makefile 的 OBJS + configure print_enabled_components 硬编码），
 # 写进 --enable-filter 会被 filter 掉并触发 "did not match anything" 告警。
 filters=(fps crop scale format null aformat anull atrim trim
-         hflip vflip rotate transpose alphamerge)
+         hflip vflip rotate transpose alphamerge
+         hwdownload scale_d3d11)
 protocols=(file pipe)
 
 join() { local IFS=,; echo "$*"; }
@@ -392,6 +411,7 @@ cp "$work/src/bzip2/LICENSE"           "$out/licenses/bzip2-LICENSE"
   echo "        https://zlib.net/fossils/zlib-${ZLIB_VERSION}.tar.gz sha256 ${ZLIB_SHA256}"
   echo "        https://sourceware.org/pub/bzip2/bzip2-${BZIP2_VERSION}.tar.gz sha256 ${BZIP2_SHA256}"
   echo "Recipe: scripts/build-ffmpeg.sh (Catfish-Y/VSE-Rust)"
+  echo "Patch: scripts/patches/ffmpeg-scale-d3d11-hse.patch (scale_d3d11: single-slice pool for NV12/P010 + crop_x/crop_y/crop_w/crop_h)"
   # Configure 行里的绝对路径（$work = 仓库内 build/ffmpeg-cross）随构建环境变化：
   # CI 是 /home/runner/work/...，本机是各自的工作区路径。写进产物会让
   # BUILD-INFO.txt 的 SHA256 因环境而异，破坏"同配方逐字节可复现"。

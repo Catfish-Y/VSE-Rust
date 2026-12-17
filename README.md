@@ -14,11 +14,11 @@
   - **质量档 `llama-server` / `openai`**：GLM-OCR Q4 本地 sidecar 或外部 OpenAI 兼容 API，网格拼图识别
 - **三种形态**：CLI（`hse.exe`）、HTTP API（`hse-server.exe`，axum）、桌面 GUI（Tauri 2 + Svelte 5）
 - **桌面 GUI**：**支持把视频文件直接拖放到主界面选片**（Tauri 原生拖放事件，格式校验 + 拖放反馈，也可点击「选择视频」）+ 可播放预览（播放/暂停/逐帧/进度条跳转，暂停时框选字幕区域；WebView2 不支持的编码自动降级 ffmpeg 抽帧）+ **设置中心**（23 项精度/速度/调试参数，含中文影响说明，单项/全部可恢复默认；**GPU 按显卡名称选择**，不再手填设备序号）+ 结果条目点击回跳预览核对
-- **视频解码加速**：配置 `decode.mode` / 设置中心「视频解码方式」可选 CPU（默认）或 GPU（D3D11VA，按显卡友好名称列出本机可用设备；支持 H.264/HEVC/VP9/MPEG-2/VC-1/WMV3）。不支持的编码、显卡或硬解失败自动回退 CPU 并记录告警；滤镜仍在 CPU 侧执行，输出尺寸/时间轴语义与 CPU 解码一致。M0 探测帧、M1 检测与 GUI 预览统一遵循
+- **视频解码加速**：配置 `decode.mode` / 设置中心「视频解码方式」可选 CPU（默认）或 GPU（D3D11VA，按显卡友好名称列出本机可用设备；支持 H.264/HEVC/VP9/MPEG-2/VC-1/WMV3）。GPU 路径在 GPU 侧完成 `fps` 降采样与字幕 ROI 裁剪（VPP 源矩形）后只回读 ROI 小帧到 CPU，时间轴与 CPU 解码一致（像素为硬解/swscale 路径，存在 ≤1 灰阶级差异）；需随包 FFmpeg 为 hse4+（含 `hwdownload`/`scale_d3d11` 与裁剪补丁）。不支持的编码、显卡或硬解失败自动回退 CPU 并记录告警。仅 M1 检测全片顺序解码生效，M0 探测帧与 GUI 预览的 seek 抽帧固定走 CPU（每次新起进程初始化 GPU 设备反而更慢）
 - **v0.3.1 质量修复**：修正 ffmpeg crop 色度取偶导致的中间产物图像斜切/截断交换、OCR 阅读顺序不确定、时间轴采样间隔脱钩等 7 项缺陷，以及水印误抹字幕首尾字、det 输入双轴拉伸、网格假笔画等 5 项次要问题（详见提交 `6622fdd`）
-- **v0.5.0 硬件解码与依赖自托管**：新增全局 `decode.mode` 设置（CPU / GPU D3D11VA，按显卡友好名称列出本机可用设备），自建 FFmpeg 配方升至 hse3 并启用对应编码硬解；PP-OCRv6 / ONNX Runtime / DirectML 改由本仓库 `deps-v1` 镜像分发，仅首次从上游下载
+- **v0.5.0 硬件解码与依赖自托管**：新增全局 `decode.mode` 设置（CPU / GPU D3D11VA，按显卡友好名称列出本机可用设备），自建 FFmpeg 配方升至 hse4（D3D11VA 硬解 + GPU 侧 fps/ROI 裁剪滤镜）；ONNX Runtime 改用 DirectML 版（NuGet `Microsoft.ML.OnnxRuntime.DirectML` 1.22.0，真正启用 GPU 推理）；PP-OCRv6 / ONNX Runtime / DirectML 由本仓库 `deps-v2` 镜像分发，仅首次从上游下载
 - **v0.4.0 效率与体验**：默认内存模式不再落盘中间图像与任务日志（设置中心「调试」或 `--debug` 可恢复全量落盘）；字幕按源视频名输出；M1 中值/差分/滤波 rayon 并行、GUI 预检抽帧并行、短字幕检出阈值优化；新增 `default / adaptive / dense` 三档识别密度
-- **许可干净**：ffmpeg 为**本仓库自建的精简 LGPL 构建**（按 HSE 实际调用做组件白名单，含 D3D11VA 硬件解码，约 23 MB，原第三方全量包 265.62MB，缩减约 91%）；ONNX Runtime MIT；DirectML MIT；PP-OCRv6 Apache-2.0；GPLv2 的 VideoSubFinder 仅作可选外挂、不随包分发（见 `THIRD_PARTY_NOTICES.md`）
+- **许可干净**：ffmpeg 为**本仓库自建的精简 LGPL 构建**（按 HSE 实际调用做组件白名单，含 D3D11VA 硬件解码与 GPU 侧裁剪滤镜，补丁源码见 `scripts/patches/`，约 23 MB，原第三方全量包 265.62MB，缩减约 91%）；ONNX Runtime DirectML 版 MIT；DirectML MIT；PP-OCRv6 Apache-2.0；GPLv2 的 VideoSubFinder 仅作可选外挂、不随包分发（见 `THIRD_PARTY_NOTICES.md`）
 
 ## 文档索引
 
@@ -47,7 +47,7 @@ docs/             技术路线、资产清单、未修复项、CI-Release 备忘
 .github/workflows CI（测试门禁 + 一次编译出便携包与安装器）
                   Release（优先复用同 commit 的 CI 产物；无产物才回退完整构建）
                   FFmpeg（精简 LGPL 构建：交叉编译 → Windows 冒烟 → 独立 tag）
-                  External Dependencies Mirror（deps-v1：首次下载上游并打包回填，之后只走镜像）
+                  External Dependencies Mirror（deps-v2：首次下载上游并打包回填，之后只走镜像）
 ```
 
 ## 外部资产（运行前必需）
@@ -57,7 +57,7 @@ docs/             技术路线、资产清单、未修复项、CI-Release 备忘
 | 资产 | 放置目录 |
 |---|---|
 | ffmpeg.exe + ffprobe.exe（自建精简 LGPL 构建，静态链接无第三方 DLL） | `third_party/ffmpeg/` |
-| onnxruntime.dll **1.22.0**（与 ort 2.0.0-rc.10 配套，版本红线） | `third_party/onnxruntime/` |
+| onnxruntime.dll **1.22.0 DirectML 版**（含 DmlExecutionProvider，与 ort 2.0.0-rc.10 配套，版本红线） | `third_party/onnxruntime/` |
 | DirectML.dll **1.15.x**（GPU 加速运行库，MIT，约 18MB；CPU 模式可缺省） | `third_party/directml/`（或 exe 同目录） |
 | PP-OCRv6 **tiny / small / medium** det+rec 共 6 套（各含 inference.onnx + inference.yml） | `third_party/models/PP-OCRv6_<档位>_<det\|rec>_onnx/` |
 
@@ -65,14 +65,14 @@ docs/             技术路线、资产清单、未修复项、CI-Release 备忘
 
 ```powershell
 pwsh scripts/fetch-ffmpeg.ps1 -Dest third_party/ffmpeg           # 自建精简包（体积以清单为准）
-pwsh scripts/fetch-models.ps1 -Dest third_party/models           # 三档全下，约 168MiB（deps-v1 镜像）
+pwsh scripts/fetch-models.ps1 -Dest third_party/models           # 三档全下，约 168MiB（deps-v2 镜像）
 pwsh scripts/fetch-models.ps1 -Dest third_party/models -Tiers small
 pwsh scripts/fetch-runtime.ps1 -Component ort -Dest third_party/onnxruntime
 pwsh scripts/fetch-runtime.ps1 -Component directml -Dest third_party/onnxruntime
 ```
 
 > PP-OCRv6 / ONNX Runtime / DirectML 与 FFmpeg 一样走自托管镜像：首次由 CI 的
-> `deps.yml` 从原始链接下载一次并发布到本仓库 `deps-v1` Release，之后所有
+> `deps.yml` 从原始链接下载一次并发布到本仓库 `deps-v2` Release，之后所有
 > CI / Release / 本地只从镜像下载并校验，避免重复请求上游被限流或上游变更失败。
 
 > FFmpeg 产物清单 `scripts/ffmpeg-asset.psd1` 的校验值由首次 CI **自动引导回填**：
@@ -131,7 +131,7 @@ GUI：选择视频（**直接把文件拖进窗口**或点击右上角「选择�
   - **回退路径**：无可用 CI 产物时，独立 **smoke job 前置**（全部单测 + **三档** ONNX 冒烟），
     任一档失败则不构建、不发布
 - **ffmpeg.yml**（构建配方变更 / 手动）：交叉编译 → PE 静态自检 →
-  Windows 功能冒烟（抽帧字节数精确匹配、软字幕内容往返、D3D11VA 编译检查、许可与体积门禁）→ 独立 tag 发布
+  Windows 功能冒烟（抽帧字节数精确匹配、软字幕内容往返、hwdownload/scale_d3d11 滤镜与 D3D11VA GPU 滤镜链检查、许可与体积门禁）→ 独立 tag 发布
 
 便携包与安装器同源同字节（同一 job、同一次编译），这是 Release 复用产物的前提。
 

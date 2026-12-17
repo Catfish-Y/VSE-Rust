@@ -149,7 +149,7 @@ jobs:
             滤镜仍在 CPU 侧执行，输出尺寸与时间轴语义与 CPU 解码一致。
 
             **外部依赖自托管镜像**：PP-OCRv6 三档模型、ONNX Runtime 1.22.0、
-            DirectML 1.15.2 改由本仓库 `deps-v1` 镜像分发，仅首次从上游下载并打包，
+            DirectML 1.15.2 改由本仓库 `deps-v2` 镜像分发，仅首次从上游下载并打包，
             之后 CI/Release 只从镜像拉取并逐文件校验 SHA256，避免重复请求外部链接
             导致失败或被限流。
 
@@ -220,7 +220,7 @@ jobs:
             exit $code
           }
 
-      # 外部依赖（ORT / 模型）只从自托管镜像 deps-v1 下载；未就绪时自动引导一次
+      # 外部依赖（ORT / 模型）只从自托管镜像 deps-v2 下载；未就绪时自动引导一次
       - name: Ensure external dependency mirror
         shell: pwsh
         env:
@@ -235,7 +235,7 @@ jobs:
           . ./scripts/ci-annotate.ps1
           Invoke-Annotated -Label "拉取 ONNX Runtime" -Script { ./scripts/fetch-runtime.ps1 -Component ort -Dest ci-assets }
 
-      # 三档模型：从 deps-v1 镜像归档下载 + 逐文件校验（清单见 scripts/models.psd1）
+      # 三档模型：从 deps-v2 镜像归档下载 + 逐文件校验（清单见 scripts/models.psd1）
       - name: Fetch PP-OCRv6 models from mirror (tiny + small + medium)
         shell: pwsh
         run: |
@@ -328,7 +328,7 @@ jobs:
             Write-Host "已同步 $branch 最新 FFmpeg 清单"
           }
 
-      # 外部依赖清单与 deps-v1 镜像（引导回填可能晚于 tag/checkout）
+      # 外部依赖清单与 deps-v2 镜像（引导回填可能晚于 tag/checkout）
       - name: Ensure external dependency mirror
         shell: pwsh
         env:

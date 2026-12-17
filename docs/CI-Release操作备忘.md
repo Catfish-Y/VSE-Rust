@@ -8,13 +8,14 @@
 |---|---|---|
 | `ci.yml` | push/PR main | `check`：manifest 自洽（硬）→ fmt/clippy（软）→ 全 workspace 单测（硬）→ 引导/同步外部依赖镜像 → 下载 ORT 1.22.0 + 三档模型 → 逐档 ONNX 真实推理冒烟（硬）。`package`：一次编译 CLI/server/desktop → NSIS → 便携包 → 29 项资产校验 → 上传 artifact（retention 14 天）。 |
 | `release.yml` | tag `v*` / 手动 | **路径 A（主）**：按 tag 指向的 commit 查同 SHA 成功 CI run，复用产物发布，不重编不重测，发布前仍做完整性自检。**路径 B（回退）**：`smoke`（全单测 + 三档冒烟）前置 → `build` → 发布；任一档失败不构建、不发布。 |
-| `deps.yml` | 清单/打包脚本 push main / 手动 / CI 引导 | **首次一次性**：从上游下载 PP-OCRv6 / ONNX Runtime / DirectML → 打精简归档 → 回填 `models.psd1` / `runtime.psd1`（`[skip ci]`）→ 发布 `deps-v1`（`make_latest: false`）。之后 CI/Release 只从 `deps-v1` 下载。 |
+| `deps.yml` | 清单/打包脚本 push main / 手动 / CI 引导 | **首次一次性**：从上游下载 PP-OCRv6 / ONNX Runtime（DirectML 版 NuGet）/ DirectML → 打精简归档 → 回填 `models.psd1` / `runtime.psd1`（`[skip ci]`）→ 发布 `deps-v2`（`make_latest: false`）。之后 CI/Release 只从 `deps-v2` 下载。 |
 | `ffmpeg.yml` | 配方变更 / 手动 | 交叉编译 → PE 静态自检（含 D3D11VA hwaccel）→ Windows 功能冒烟（字节数精确匹配 + `-hwaccels` 含 d3d11va；实机硬解尽力检查不构成门禁）→ backfill → 发布独立 tag；tag / URL 由 `scripts/ffmpeg-asset.psd1` 决定。 |
 
-## 外部依赖镜像（deps-v1）
+## 外部依赖镜像（deps-v2）
 
-- **只下一次上游**：`fetch-models.ps1` / `fetch-runtime.ps1` 默认从 `https://github.com/Catfish-Y/VSE-Rust/releases/download/deps-v1/` 下载并校验；直连 ModelScope / GitHub Releases / NuGet 只存在于 `scripts/stage-deps.ps1`（`deps.yml` 专属）。
-- **首次自动引导**：CI check / package 与 Release 回退路径在下载依赖前调用 `scripts/resolve-deps.ps1`。清单未回填或 `deps-v1` 资产缺失时：push/手动场景触发 `deps.yml` 并等待回填+发布；PR 只读等待主分支。若 push 同时触发了 `deps.yml`，resolve 复用同 commit 在途 run，不重复下载。
+- **只下一次上游**：`fetch-models.ps1` / `fetch-runtime.ps1` 默认从 `https://github.com/Catfish-Y/VSE-Rust/releases/download/deps-v2/` 下载并校验；直连 ModelScope / GitHub Releases / NuGet 只存在于 `scripts/stage-deps.ps1`（`deps.yml` 专属）。`deps-v1` 已废弃（ORT 为 CPU-only，GPU 推理静默回退 CPU）。
+- **ORT 必须是 DirectML 版**：`runtime.psd1` 的 `Ort.UpstreamUrl` 指向 NuGet `Microsoft.ML.OnnxRuntime.DirectML` 1.22.0（包内 `runtimes/win-x64/native/onnxruntime.dll` 含 `OrtSessionOptionsAppendExecutionProvider_DML`）。`stage-deps.ps1` 必须显式选 `win-x64`（包内还有 arm64/x86；`Sort FullName` 会误选 `win-arm64`），并在打包时校验 DLL 导出符号，缺失即失败。
+- **首次自动引导**：CI check / package 与 Release 回退路径在下载依赖前调用 `scripts/resolve-deps.ps1`。清单未回填或 `deps-v2` 资产缺失时：push/手动场景触发 `deps.yml` 并等待回填+发布；PR 只读等待主分支。若 push 同时触发了 `deps.yml`，resolve 复用同 commit 在途 run，不重复下载。
 - **清单门禁**：`models.psd1` 的 `ModelsArchiveSize/Sha256` 与 `runtime.psd1` 的 `ZipSize/ZipSha256/Files` 由 backfill 自动写入；未回填时 fetch 脚本直接拒绝，不放行未校验二进制。`deps.yml` 打包用固定时间戳 zip，同输入可复现。
 - **升级依赖**：改 `scripts/runtime.psd1`（版本 / 上游 URL / 归档名）或 `models.psd1`（模型条目），将对应校验字段清空/归零，再跑 `deps.yml` 回填发布（若换 tag 名需同步三处 `MirrorBaseUrl` 与 fetch/verify 逻辑）。
 - **校验值防换版**：backfill 对模型 12 个文件与清单逐字节比对，不符直接失败；运行时文件值来自本次归档，此后 fetch 按清单锁定。
@@ -33,7 +34,9 @@
 - `scripts/ffmpeg-asset.psd1` 是 tag / URL / 字节数 / SHA256 的唯一事实来源，必须保留 **UTF-8 with BOM**；WinPS 5.1 无 BOM 会按 ANSI 解码中文注释而解析失败。
 - 首次未回填全自动：CI 探测未回填 → 调用 `ffmpeg.yml` 构建+冒烟+发布 → backfill job 把实测值写回清单并推回分支；等待中的 CI 轮询取新清单。回填提交 message **任何位置都不得出现方括号形式的跳过标记字面量**，否则 GitHub 会跳过整次 push 的 workflow。
 - strip 后跑 `scripts/normalize-pe.py`，归零 PE 的 COFF / debug TimeDateStamp，保证逐字节可复现；BUILD-INFO 用 `<BUILD>` 替代本机绝对路径。
-- 配方变更需递增 Recipe（当前 hse3：启用 D3D11VA 硬件解码），清空 Files 校验值待自动回填；旧 Release 与缓存均按 tag 隔离，新 tag 缺失时 `resolve-ffmpeg.ps1` 会自动触发重编。
+- 配方变更需递增 Recipe（当前 **hse4**：启用 `hwdownload` + `scale_d3d11` 并应用 `scripts/patches/ffmpeg-scale-d3d11-hse.patch`——单 slice 输出池修复 NV12 纹理数组 `E_INVALIDARG`，新增 `crop_x/crop_y/crop_w/crop_h` 源矩形裁剪），清空 Files 校验值待自动回填；旧 Release 与缓存均按 tag 隔离，新 tag 缺失时 `resolve-ffmpeg.ps1` 会自动触发重编。
+- GPU 解码强制依赖 hse4+：`accel.rs` 使用 `-hwaccel_output_format d3d11` + `fps` + `scale_d3d11` 裁剪 + `hwdownload`；`probe_hw_decode` 走同构滤镜链，旧 FFmpeg（缺滤镜/补丁）会探测失败自动回退 CPU。`seek` 抽帧（M0/GUI 预览）固定 CPU，避免每次新起进程初始化 D3D11。
+- `ci.yml` 的 ONNX 冒烟只验证 CPU 推理；ORT DLL 是否含 DML 符号由 `stage-deps.ps1` 打包护栏保证，改依赖后需在真机用 `device=gpu` 任务回归一次（日志应出现 `DirectML GPU 会话已建立`，且不再有 `DML EP 注册失败`）。
 
 ## 错误回写（annotations）
 

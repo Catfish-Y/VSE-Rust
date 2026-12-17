@@ -135,7 +135,7 @@ jobs:
           if-no-files-found: ignore
 
       # ONNX 真实推理冒烟：与 release 门禁同源，PR 阶段即暴露引擎问题。
-      # 外部依赖（ORT / PP-OCRv6）默认只从自托管镜像 deps-v1 下载并校验；
+      # 外部依赖（ORT / PP-OCRv6）默认只从自托管镜像 deps-v2 下载并校验；
       # 首次未就绪时 resolve 脚本会触发 deps.yml 完成一次性上游下载+发布+回填。
       - name: Ensure external dependency mirror
         shell: pwsh
@@ -154,7 +154,7 @@ jobs:
           . ./scripts/ci-annotate.ps1
           Invoke-Annotated -Label "拉取 ONNX Runtime" -Script { ./scripts/fetch-runtime.ps1 -Component ort -Dest ci-assets }
 
-      # 三档全下（tiny/small/medium）：从 deps-v1 镜像归档下载，校验归档 +
+      # 三档全下（tiny/small/medium）：从 deps-v2 镜像归档下载，校验归档 +
       # 逐文件 Size/SHA256，防止上游换版导致 onnx/yml 失配。
       - name: Fetch PP-OCRv6 models from mirror (tiny + small + medium)
         shell: pwsh
@@ -224,7 +224,7 @@ jobs:
             Write-Host "已同步 $ref 最新 FFmpeg 清单（全部已回填）"
           }
 
-      # 外部依赖镜像同样按需引导/同步清单：后续下载只走 deps-v1 Release
+      # 外部依赖镜像同样按需引导/同步清单：后续下载只走 deps-v2 Release
       - name: Ensure external dependency mirror
         shell: pwsh
         env:

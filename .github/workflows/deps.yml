@@ -6,8 +6,8 @@ name: External Dependencies Mirror
 #   · 首次合并后（清单/打包脚本变更触发 push），或 CI 的 resolve-deps.ps1 自动 dispatch；
 #   · 依赖升级后手动 dispatch。
 #
-# 流程：从上游下载一次 → 打包精简归档 → 回填清单校验值（[skip ci]）→ 发布 deps-v1。
-# 之后 CI / Release / 本地 fetch 脚本只从本仓库 deps-v1 Release 下载并逐项校验，
+# 流程：从上游下载一次 → 打包精简归档 → 回填清单校验值（[skip ci]）→ 发布 deps-v2。
+# 之后 CI / Release / 本地 fetch 脚本只从本仓库 deps-v2 Release 下载并逐项校验，
 # 不再重复请求 ModelScope / GitHub Releases / NuGet。
 # 本 workflow 不随 v* tag 触发 Release。
 
@@ -75,7 +75,7 @@ jobs:
         run: |
           source scripts/ci-annotate.sh
           run_annotated "提交 deps 回填" bash scripts/commit-backfill.sh \
-            "chore(deps): 自动回填 deps-v1 外部依赖镜像校验值 [skip ci]" \
+            "chore(deps): 自动回填 deps-v2 外部依赖镜像校验值 [skip ci]" \
             "${{ github.ref_name }}" \
             scripts/models.psd1 scripts/runtime.psd1
 
@@ -95,11 +95,11 @@ jobs:
           path: dist
 
       # 文件名必须与 scripts/models.psd1 / scripts/runtime.psd1 保持一致。
-      - name: Publish deps-v1 (not latest)
+      - name: Publish deps-v2 (not latest)
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: deps-v1
-          name: External Dependencies Mirror (deps-v1)
+          tag_name: deps-v2
+          name: External Dependencies Mirror (deps-v2)
           files: |
             dist/hse-ppocrv6-models.zip
             dist/onnxruntime-1.22.0-win-x64-hse.zip
@@ -112,8 +112,8 @@ jobs:
 
             - **PP-OCRv6**（tiny / small / medium，Apache-2.0）：ModelScope 官方
               `_onnx` 仓库，6 个仓库 × (`inference.onnx` + `inference.yml`)，共 12 个文件。
-            - **ONNX Runtime 1.22.0**（MIT，与 ort `2.0.0-rc.10` 配套）：
-              `onnxruntime.dll` + `ONNXRUNTIME_LICENSE`。
+            - **ONNX Runtime 1.22.0 DirectML 版**（MIT，与 ort `2.0.0-rc.10` 配套，
+              取自 NuGet `Microsoft.ML.OnnxRuntime.DirectML`）：`onnxruntime.dll`（含 DirectML EP）+ `ONNXRUNTIME_LICENSE`。
             - **DirectML 1.15.2**（MIT，GPU 加速运行库）：
               `DirectML.dll` + `DIRECTML_LICENSE`。
 

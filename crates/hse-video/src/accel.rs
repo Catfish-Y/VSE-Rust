@@ -1,16 +1,23 @@
-//! 视频解码方式解析：CPU 软件解码 / D3D11VA 硬件解码。
+//! 视频解码方式解析：CPU 软件解码 / D3D11VA 硬件解码（GPU 侧滤镜 + 仅回读 ROI）。
 //!
-//! ## 行为一致性约束（硬件 vs 软件）
-//! 1. 只加 `-hwaccel d3d11va -hwaccel_device N`，**不设置** `-hwaccel_output_format`：
-//!    ffmpeg 会把硬解帧传回系统内存，`fps` / `crop exact=1` / 显式 `scale` /
-//!    `format` 仍全部在 CPU 滤镜链上执行，输出尺寸、色度对齐与 rawvideo 字节数
-//!    与软件解码路径完全同源。
-//! 2. 时间轴仍由 `fps` 滤镜 CFR 网格决定，帧顺序与 PTS 不因硬解改变。
+//! ## 解码管线（GPU 模式，需自建 FFmpeg hse4+）
+//! 1. 保留 D3D11 帧：`-hwaccel d3d11va -hwaccel_device N -hwaccel_output_format d3d11`；
+//!    滤镜链 `fps=F,scale_d3d11=crop(ROI),hwdownload,format=nv12|p010le,format=gray|rgb24`
+//!    在 GPU 上完成 fps 降采样与字幕 ROI 裁剪（VPP 源矩形，1:1 不缩放），
+//!    再把 **ROI 小帧** 回读 CPU 转灰度/rgb24。相比每帧回读 4K 全帧，
+//!    回读量降为 1/源fps→采样fps 再乘 ROI/整帧面积比（4K 字幕带约再降 20×）。
+//!    依赖 scripts/patches/ffmpeg-scale-d3d11-hse.patch 提供的 crop_x/y/w/h。
+//! 2. 时间轴仍由 `fps` 滤镜 CFR 网格决定（fps 作用于 d3d11 帧，只改时间戳/丢帧），
+//!    帧顺序与 PTS 与 CPU 路径同源；像素与硬解解码器/swscale 路径存在 ≤1 灰阶级差异
+//!   （实测平均 0.61、最大 7，>5 仅 0.0001%，不影响阈值 28 的检测与 OCR）。
 //! 3. 仅对编译了 D3D11VA hwaccel 的编码尝试硬解（见 [`HW_CODECS`]）；
 //!    其余编码（mpeg4/vp8/theora/rv40 等）直接走 CPU，避免 ffmpeg 静默软解冒充硬解。
-//! 4. 启动前用同一适配器试解一帧：不支持该编码档次（如老显卡的 10-bit HEVC）
-//!    或驱动/设备不可用时直接回退 CPU，不改变最终结果。
-//! 5. 适配器序号取自 DXGI 枚举，与 DirectML 的 `device_id` 同一套序号。
+//! 4. 启动前用同一适配器、同一 GPU 滤镜链试解一帧（含 VPP 裁剪）：不支持该编码档次
+//!    （如老显卡的 10-bit HEVC）、驱动/设备不可用或 FFmpeg 缺滤镜时直接回退 CPU。
+//! 5. 适配器序号取自 DXGI 枚举，与 DirectML 的 `device_id` 同一套序号；
+//!    默认取第一块非软件适配器（多显卡可在设置中心按名称指定）。
+//! 6. M0/预览的 seek 抽帧不走硬解：每次调用都新起 ffmpeg 并初始化 D3D11 设备，
+//!    实测 4K 8 次 seek GPU 已 19~22s 而 CPU 仅 7s（见 decode.rs seek_raw）。
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -34,26 +41,34 @@ pub struct DecodePlan {
     pub adapter_name: Option<String>,
     /// 请求了 GPU 但回退 CPU 时的原因。
     pub fallback_reason: Option<String>,
+    /// GPU 解码帧回读后的软件像素格式名（`scale_d3d11` 的 format / `hwdownload` 后）：
+    /// 8bit 用 `nv12`，10/12bit 用 `p010le`；CPU 计划为 None。
+    pub hw_format: Option<&'static str>,
 }
 
 impl DecodePlan {
     pub fn cpu() -> Self {
-        Self { hw_adapter: None, adapter_name: None, fallback_reason: None }
+        Self { hw_adapter: None, adapter_name: None, fallback_reason: None, hw_format: None }
     }
 
     fn fallback(reason: String) -> Self {
         tracing::warn!(reason = %reason, "GPU 解码不可用，回退 CPU 软件解码");
-        Self { hw_adapter: None, adapter_name: None, fallback_reason: Some(reason) }
+        Self { hw_adapter: None, adapter_name: None, fallback_reason: Some(reason), hw_format: None }
     }
 
     pub fn is_hw(&self) -> bool { self.hw_adapter.is_some() }
 }
 
 /// 向 ffmpeg 命令追加输入侧硬件解码参数（必须位于 `-i` 之前）。
+/// 保留 d3d11 帧输出，由后续 GPU 滤镜链完成 fps/crop 后再 hwdownload。
 pub fn append_hwaccel_args(cmd: &mut Command, plan: &DecodePlan) {
     if let Some(idx) = plan.hw_adapter {
         let idx_s = idx.to_string();
-        cmd.args(["-hwaccel", "d3d11va", "-hwaccel_device", &idx_s]);
+        cmd.args([
+            "-hwaccel", "d3d11va",
+            "-hwaccel_device", &idx_s,
+            "-hwaccel_output_format", "d3d11",
+        ]);
     }
 }
 
@@ -61,6 +76,17 @@ pub fn append_hwaccel_args(cmd: &mut Command, plan: &DecodePlan) {
 pub fn codec_hw_supported(codec: &str) -> bool {
     let c = codec.trim().to_ascii_lowercase();
     HW_CODECS.iter().any(|x| *x == c)
+}
+
+/// 源视频像素格式 → 硬解帧回读用的软件格式名。
+/// D3D11VA 8bit 输出 NV12；10/12bit 输出 P010/P016，统一让 scale_d3d11 输出 P010。
+pub fn hw_frame_format(pix_fmt: &str) -> &'static str {
+    let p = pix_fmt.trim().to_ascii_lowercase();
+    if p.contains("10") || p.contains("12") || p.contains("16") || p.contains("p010") || p.contains("p016") {
+        "p010le"
+    } else {
+        "nv12"
+    }
 }
 
 /// 纯函数：从非软件 GPU 列表中选出目标适配器。
@@ -103,12 +129,12 @@ pub fn resolve_decode_plan(video: &Path, cfg: &DecodeConfig) -> DecodePlan {
 }
 
 fn resolve_uncached(video: &Path, cfg: &DecodeConfig) -> DecodePlan {
-    let codec = match probe_codec(video) {
-        Ok(c) => c,
+    let info = match probe_stream_info(video) {
+        Ok(i) => i,
         Err(e) => return DecodePlan::fallback(format!("无法读取视频编码: {e}")),
     };
-    if !codec_hw_supported(&codec) {
-        return DecodePlan::fallback(format!("视频编码 {codec} 不支持 D3D11VA 硬件解码，使用 CPU"));
+    if !codec_hw_supported(&info.codec) {
+        return DecodePlan::fallback(format!("视频编码 {} 不支持 D3D11VA 硬件解码，使用 CPU", info.codec));
     }
     let wanted = cfg.gpu_name.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let gpus: Vec<GpuInfo> = hse_core::gpu::list_gpus().into_iter().filter(|g| !g.software).collect();
@@ -117,55 +143,71 @@ fn resolve_uncached(video: &Path, cfg: &DecodeConfig) -> DecodePlan {
         Err(reason) => return DecodePlan::fallback(reason),
     };
     let adapter_id = adapter.id.max(0) as u32;
-    if let Err(reason) = probe_hw_decode(video, adapter_id) {
+    let sw = hw_frame_format(&info.pix_fmt);
+    if let Err(reason) = probe_hw_decode(video, adapter_id, sw) {
         return DecodePlan::fallback(format!("GPU 硬解探测失败（{}）: {reason}", adapter.name));
     }
     tracing::info!(
-        codec = %codec, adapter = adapter_id, gpu = %adapter.name,
-        "视频解码使用 D3D11VA 硬件加速"
+        codec = %info.codec, pix_fmt = %info.pix_fmt, adapter = adapter_id, gpu = %adapter.name,
+        "视频解码使用 D3D11VA 硬件加速（GPU 侧 fps+裁剪，仅回读 ROI）"
     );
     DecodePlan {
         hw_adapter: Some(adapter_id),
         adapter_name: Some(adapter.name.clone()),
         fallback_reason: None,
+        hw_format: Some(sw),
     }
 }
 
-/// 读取首个视频流的编码名（速度远快于完整 probe_video）。
-fn probe_codec(video: &Path) -> Result<String, String> {
+struct StreamInfo {
+    codec: String,
+    pix_fmt: String,
+}
+
+/// 读取首个视频流的编码名与像素格式（速度远快于完整 probe_video）。
+fn probe_stream_info(video: &Path) -> Result<StreamInfo, String> {
     let out = hse_core::proc::command_no_window(ffprobe_bin())
         .args([
             "-v", "error", "-select_streams", "v:0",
-            "-show_entries", "stream=codec_name", "-of", "default=noprint_wrappers=1:nokey=1",
+            "-show_entries", "stream=codec_name,pix_fmt", "-of", "default=noprint_wrappers=1",
         ])
         .arg(video)
         .output()
         .map_err(|e| format!("无法启动 ffprobe: {e}"))?;
     ensure_ok("ffprobe", out.status, &String::from_utf8_lossy(&out.stderr))
         .map_err(|e| e.to_string())?;
-    let codec = String::from_utf8_lossy(&out.stdout)
-        .lines().next().unwrap_or("").trim().to_ascii_lowercase();
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut codec = String::new();
+    let mut pix_fmt = String::new();
+    for line in text.lines() {
+        if let Some(v) = line.strip_prefix("codec_name=") { codec = v.trim().to_ascii_lowercase(); }
+        if let Some(v) = line.strip_prefix("pix_fmt=") { pix_fmt = v.trim().to_ascii_lowercase(); }
+    }
     if codec.is_empty() {
         return Err("ffprobe 未返回视频编码名".into());
     }
-    Ok(codec)
+    Ok(StreamInfo { codec, pix_fmt })
 }
 
-/// 用目标适配器试解一帧：验证 ffmpeg 编译了 d3d11va、设备可用、该视频确实能硬解。
-/// 输出缩到 160×90 灰度，避免为大分辨率视频传输整帧。
-fn probe_hw_decode(video: &Path, adapter: u32) -> Result<(), String> {
+/// 用目标适配器按与正式流水线同构的 GPU 滤镜链试解一帧：
+/// 验证 ffmpeg 编译了 d3d11va + hwdownload + scale_d3d11 裁剪补丁、设备可用、
+/// 该视频确实能硬解且 VPP 裁剪可执行。输出固定 64×64 灰度（4096 字节），
+/// 避免为大分辨率视频传输整帧。
+fn probe_hw_decode(video: &Path, adapter: u32, sw_format: &str) -> Result<(), String> {
     let adapter_s = adapter.to_string();
+    let vf = format!(
+        "fps=1,scale_d3d11=width=64:height=64:format={sw_format}:crop_x=0:crop_y=0:crop_w=64:crop_h=64,\
+         hwdownload,format={sw_format},format=gray"
+    );
     let out = hse_core::proc::command_no_window(ffmpeg_bin())
         .args([
             "-hide_banner", "-loglevel", "error",
             "-hwaccel", "d3d11va", "-hwaccel_device", &adapter_s,
+            "-hwaccel_output_format", "d3d11",
         ])
         .arg("-i").arg(video)
-        .args([
-            "-map", "0:v:0", "-frames:v", "1", "-an", "-sn",
-            "-vf", "scale=160:90,format=gray",
-            "-f", "rawvideo", "-pix_fmt", "gray", "pipe:1",
-        ])
+        .args(["-map", "0:v:0", "-frames:v", "1", "-an", "-sn", "-vf", &vf])
+        .args(["-f", "rawvideo", "-pix_fmt", "gray", "pipe:1"])
         .output()
         .map_err(|e| tool_missing("ffmpeg", &e).to_string())?;
     if !out.status.success() {
@@ -225,12 +267,26 @@ mod tests {
             hw_adapter: Some(2),
             adapter_name: Some("NVIDIA RTX".into()),
             fallback_reason: None,
+            hw_format: Some("nv12"),
         };
         let mut gpu = Command::new("ffmpeg");
         append_hwaccel_args(&mut gpu, &plan);
         let args: Vec<_> = gpu.get_args().map(|s| s.to_string_lossy().into_owned()).collect();
-        let expected = ["-hwaccel", "d3d11va", "-hwaccel_device", "2"].map(String::from);
+        // 必须保留 d3d11 帧输出（不加 -hwaccel_output_format 会每帧回读 4K 全帧）
+        let expected = ["-hwaccel", "d3d11va", "-hwaccel_device", "2", "-hwaccel_output_format", "d3d11"]
+            .map(String::from);
         assert_eq!(args, expected);
+    }
+
+    #[test]
+    fn hw_frame_format_maps_bit_depth() {
+        assert_eq!(hw_frame_format("yuv420p"), "nv12");
+        assert_eq!(hw_frame_format("yuvj420p"), "nv12");
+        assert_eq!(hw_frame_format("nv12"), "nv12");
+        assert_eq!(hw_frame_format("yuv420p10le"), "p010le");
+        assert_eq!(hw_frame_format("YUV420P10BE"), "p010le");
+        assert_eq!(hw_frame_format("yuv420p12le"), "p010le");
+        assert_eq!(hw_frame_format(""), "nv12");
     }
 
     #[test]

@@ -6,7 +6,7 @@
 CI、Release 与本地资产准备共用此脚本，避免多处重复维护 URL 与校验和。
 清单见 scripts/models.psd1（唯一事实来源）。
 
-默认从本仓库自托管镜像 Release（deps-v1）下载单个模型归档，逐项校验归档
+默认从本仓库自托管镜像 Release（deps-v2）下载单个模型归档，逐项校验归档
 字节数 + SHA256，解压后再逐文件校验，**不再每次直连 ModelScope**：
   · 避免高频 CI/PR 重复请求上游被限流或封禁；
   · 避免上游链接/内容变化导致构建失败（归档哈希锁定）。
@@ -154,7 +154,7 @@ if ($pending.Count -gt 0 -and $Upstream) {
     $extract = Join-Path $stage 'x'
     $url = "$($manifest.MirrorBaseUrl)/$([string]$manifest.ModelsArchive)"
     if (-not (Get-RemoteFile -Url $url -OutFile $archive -Label ([string]$manifest.ModelsArchive))) {
-        throw "模型镜像归档下载失败: $url（请确认 deps-v1 Release 已发布）"
+        throw "模型镜像归档下载失败: $url（请确认 $($manifest.MirrorTag) Release 已发布）"
     }
     if (-not (Test-ModelFile -Path $archive -Size ([long]$manifest.ModelsArchiveSize) -Sha256 ([string]$manifest.ModelsArchiveSha256))) {
         $len = (Get-Item $archive).Length

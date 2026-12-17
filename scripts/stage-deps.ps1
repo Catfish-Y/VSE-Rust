@@ -4,7 +4,7 @@
 
 .DESCRIPTION
 仅由 .github/workflows/deps.yml 调用。CI / Release / 本地常规流程不再直连上游，
-而是通过 fetch-models.ps1 / fetch-runtime.ps1 从 deps-v1 Release 下载并校验。
+而是通过 fetch-models.ps1 / fetch-runtime.ps1 从 deps-v2 Release 下载并校验。
 
 输出（到 -OutDir）：
   · hse-ppocrv6-models.zip                三档 6 个仓库 × (inference.onnx + inference.yml)
@@ -104,8 +104,17 @@ try {
     $ortTmp = Join-Path $work 'ort-x'
     Get-UpstreamFile -Url ([string]$ort.UpstreamUrl) -OutFile $ortZip -Label "ONNX Runtime $($ort.Version)"
     Expand-Archive -Path $ortZip -DestinationPath $ortTmp -Force
-    $ortDll = Get-ChildItem -Recurse $ortTmp -Filter 'onnxruntime.dll' -File | Sort-Object FullName | Select-Object -First 1
-    if (-not $ortDll) { throw "ONNX Runtime 上游包内未找到 onnxruntime.dll" }
+    # DirectML 版 NuGet 包内含 arm64/x64/x86 三个 DLL，必须显式限定 win-x64
+    # （Sort-Object FullName 会把 win-arm64 排在最前，误选 ARM 产物）。
+    $ortDll = Get-ChildItem -Recurse $ortTmp -Filter 'onnxruntime.dll' -File |
+        Where-Object { $_.FullName -match 'win-x64' } | Sort-Object FullName | Select-Object -First 1
+    if (-not $ortDll) { throw "ONNX Runtime 上游包内未找到 win-x64 onnxruntime.dll" }
+    # 护栏：必须是含 DirectML EP 的构建（导出符号 OrtSessionOptionsAppendExecutionProvider_DML）。
+    # 官方 onnxruntime-win-x64-*.zip 是 CPU-only，缺该符号时运行期会静默回退 CPU。
+    $ortAscii = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes($ortDll.FullName))
+    if (-not $ortAscii.Contains('OrtSessionOptionsAppendExecutionProvider_DML')) {
+        throw "onnxruntime.dll 缺少 DirectML EP 导出符号（OrtSessionOptionsAppendExecutionProvider_DML）：请确认上游为 Microsoft.ML.OnnxRuntime.DirectML 包"
+    }
     $ortLic = Get-ChildItem -Recurse $ortTmp -Filter 'LICENSE' -File | Sort-Object FullName | Select-Object -First 1
     if (-not $ortLic) { throw "ONNX Runtime 上游包内未找到 LICENSE（发布合规要求）" }
     Copy-Item $ortDll.FullName (Join-Path $ortStage 'onnxruntime.dll')

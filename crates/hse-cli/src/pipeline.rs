@@ -146,7 +146,8 @@ pub fn run(cfg: &Config, wd: &WorkDir) -> Result<String> {
         return Ok(format!("检测到软字幕轨，已直接导出: {}", out_srt.display()));
     }
 
-    // 解码方式：解析一次并缓存（M0 探测帧/M1 检测/GUI 预览共用同一计划）。
+    // 解码方式：解析一次并缓存（M1 两次 FrameReader 顺序解码共用同一计划；
+    // M0 探测帧与 GUI 预览的 seek 抽帧固定走 CPU，见 hse-video decode::seek_raw）。
     // GPU 请求不可用（编码不支持/设备不存在/硬解探测失败）时回退 CPU 并写入告警。
     if cfg.decode.wants_gpu() {
         let plan = hse_video::resolve_decode_plan(video, &cfg.decode);

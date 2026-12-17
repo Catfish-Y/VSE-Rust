@@ -26,7 +26,9 @@ pub struct Config {
     pub decode: DecodeConfig,
 }
 
-/// 视频解码方式（全局生效：M0 探测帧、M1 检测、GUI 预览抽帧等所有 ffmpeg 解码场合）。
+/// 视频解码方式（M1 检测的全片顺序解码生效：GPU 侧完成 fps 降采样与字幕 ROI 裁剪后
+/// 只回读 ROI 小帧；M0 探测帧与 GUI 预览的 seek 抽帧固定走 CPU——每次新起进程初始化
+/// GPU 设备反而更慢）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DecodeConfig {
@@ -34,7 +36,7 @@ pub struct DecodeConfig {
     #[serde(default = "dec_mode")]
     pub mode: String,
     /// GPU 友好名称（DXGI 适配器描述）。mode=gpu 时生效：
-    /// None/空 = 首块非软件 GPU；指定名称不存在或硬解不可用时回退 CPU 并告警。
+    /// None/空 = 第一块非软件 GPU（DXGI 顺序）；指定名称不存在或硬解不可用时回退 CPU 并告警。
     #[serde(default)]
     pub gpu_name: Option<String>,
 }

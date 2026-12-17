@@ -105,7 +105,7 @@ Ok "许可配置检查通过"
 $need = @{
     '-decoders' = @('h264','hevc','libdav1d','vp9','mpeg4','mpeg2video','subrip','mov_text','rawvideo')
     '-muxers'   = @('rawvideo','srt')
-    '-filters'  = @('fps','crop','scale','format')
+    '-filters'  = @('fps','crop','scale','format','hwdownload','scale_d3d11')
     '-demuxers' = @('mov','matroska','mpegts','avi')
     # srt 与 subrip 是独立编码器：probe.rs 用 -c:s srt，二者都必须在
     '-encoders' = @('rawvideo','subrip','srt')
@@ -260,23 +260,25 @@ foreach ($pair in @(@($subMp4, 'mov_text'), @($subMkv, 'subrip'))) {
     Ok "$codec → srt 内容与时间戳往返一致"
 }
 
-Head "6. D3D11VA 实机硬解（尽力而为，不构成发布门禁）"
+Head "6. D3D11VA 实机硬解链（GPU 侧 fps+裁剪+回读，尽力而为，不构成发布门禁）"
 # mpeg2video 在 D3D11VA 白名单内；CI runner 可能无 GPU/驱动，失败时跳过。
+# 与 hse-video 的 GPU 路径同构：d3d11 输出格式 → GPU fps → scale_d3d11 裁剪 200x60
+# → hwdownload → CPU gray，1 帧 = 200*60 = 12000 B。
 $hwOut = Join-Path $WorkDir 'hw_decode.gray'
 $hwErr = Join-Path $WorkDir 'hw_decode.err'
 try {
     $hw = Start-Process -FilePath $ff -ArgumentList @(
         '-hide_banner','-loglevel','error','-y',
-        '-hwaccel','d3d11va','-hwaccel_device','0',
+        '-hwaccel','d3d11va','-hwaccel_device','0','-hwaccel_output_format','d3d11',
         '-i',$ts,'-frames:v','1','-an','-sn',
-        '-vf','scale=160:90,format=gray',
+        '-vf','fps=5,scale_d3d11=width=200:height=60:format=nv12:crop_x=60:crop_y=170:crop_w=200:crop_h=60,hwdownload,format=nv12,format=gray',
         '-f','rawvideo','-pix_fmt','gray','pipe:1'
     ) -NoNewWindow -Wait -PassThru -RedirectStandardOutput $hwOut -RedirectStandardError $hwErr
     $len = if (Test-Path $hwOut) { (Get-Item $hwOut).Length } else { 0 }
-    if ($hw.ExitCode -eq 0 -and $len -eq 14400) {
-        Ok "D3D11VA 硬解一帧成功（mpeg2video → 14400 B）"
+    if ($hw.ExitCode -eq 0 -and $len -eq 12000) {
+        Ok "D3D11VA GPU 滤镜链一帧成功（mpeg2video → scale_d3d11 crop → hwdownload → 12000 B）"
     } else {
-        Write-Host "  [skip] 当前环境无可用 D3D11VA 设备（exit=$($hw.ExitCode), bytes=$len），跳过实机硬解；HSE 运行时会自动回退 CPU"
+        Write-Host "  [skip] 当前环境无可用 D3D11VA 设备或滤镜链（exit=$($hw.ExitCode), bytes=$len），跳过实机硬解；HSE 运行时会自动回退 CPU"
     }
 } catch {
     Write-Host "  [skip] D3D11VA 实机冒烟异常: $_"

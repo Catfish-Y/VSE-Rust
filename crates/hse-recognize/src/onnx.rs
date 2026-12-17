@@ -498,8 +498,14 @@ fn create_session(model_path: &Path, cfg: &OnnxConfig) -> Result<(Session, bool)
         // 按 GPU 名称解析 DXGI 序号；缺失/失配时回退 gpu_id、再回退首个非软件适配器。
         let (device_id, device_name) = crate::gpu::resolve_device_id(cfg.gpu_id, cfg.gpu_name.as_deref());
         let dml = ort::execution_providers::DirectMLExecutionProvider::default()
-            .with_device_id(device_id);
-        match builder().and_then(|b| b.with_execution_providers([dml.build()])) {
+            .with_device_id(device_id)
+            // error_on_failure：EP 注册失败必须返回 Err。ort 默认 fail_silently 会吞掉
+            // 注册失败（典型：随包 onnxruntime.dll 是 CPU-only 版、缺 DML 导出符号），
+            // 继续创建 CPU 会话并返回 Ok，导致日志误报"DirectML GPU 会话已建立"、
+            // 实际却跑在 CPU（v0.5.0 实测问题）。
+            .build()
+            .error_on_failure();
+        match builder().and_then(|b| b.with_execution_providers([dml])) {
             Ok(b) => match b.commit_from_file(model_path) {
                 Ok(s) => {
                     tracing::info!(
@@ -511,7 +517,10 @@ fn create_session(model_path: &Path, cfg: &OnnxConfig) -> Result<(Session, bool)
                 }
                 Err(e) => tracing::warn!(error = %e, gpu_id = device_id, "DML 会话创建失败，回退 CPU"),
             },
-            Err(e) => tracing::warn!(error = %e, "DML EP 注册失败，回退 CPU"),
+            Err(e) => tracing::warn!(
+                error = %e,
+                "DML EP 注册失败，回退 CPU（请确认 onnxruntime.dll 为 DirectML 版，含 DmlExecutionProvider）"
+            ),
         }
     }
     #[cfg(not(feature = "directml"))]

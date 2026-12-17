@@ -37,7 +37,7 @@ CLI / Tauri 桌面 / HTTP API
 
 | 层 | 选型 |
 |---|---|
-| 解码 / 探测 / 软字幕 | ffmpeg + ffprobe 子进程 rawvideo 管道（纯 std，零 C 绑定）；全局 `decode.mode` 可选 CPU / GPU(D3D11VA)，回退 CPU 保结果一致 |
+| 解码 / 探测 / 软字幕 | ffmpeg + ffprobe 子进程 rawvideo 管道（纯 std，零 C 绑定）；M1 全片解码可选 CPU / GPU(D3D11VA，GPU 侧 fps+ROI 裁剪后仅回读 ROI，需 FFmpeg hse4+)；M0/预览 seek 固定 CPU；不可用自动回退 CPU |
 | 图像算法 | image/imageproc + 自写 pHash/SSIM/CLAHE/几何变换 |
 | 传统 OCR | ort 2.0.0-rc.10 + PP-OCRv6 ONNX，CPU/DirectML |
 | 本地 VLM | llama.cpp `llama-server` sidecar（常驻、崩溃隔离） |

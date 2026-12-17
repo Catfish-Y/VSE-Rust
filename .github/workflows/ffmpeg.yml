@@ -48,6 +48,7 @@ on:
       - "scripts/ffmpeg-versions.sh"
       - "scripts/smoke-ffmpeg.ps1"
       - "scripts/normalize-pe.py"
+      - "scripts/patches/**"
       - "scripts/ffmpeg-asset.psd1"
       - ".github/workflows/ffmpeg.yml"
 
@@ -76,7 +77,7 @@ jobs:
           # nasm 缺失会让 x86 汇编退化为纯 C（慢数倍）；ninja 供 dav1d 的 meson 用
           sudo apt-get install -y --no-install-recommends \
             build-essential nasm ninja-build pkg-config python3 python3-pip \
-            curl xz-utils tar gnupg ca-certificates
+            curl xz-utils tar gnupg ca-certificates patch
 
       - name: Resolve recipe metadata
         id: meta

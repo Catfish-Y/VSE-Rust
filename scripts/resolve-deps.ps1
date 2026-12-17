@@ -1,12 +1,12 @@
 ﻿<#
 .SYNOPSIS
-确保外部依赖镜像（deps-v1）已就绪；未就绪时触发 deps.yml 首次引导并等待回填（CI 专用）。
+确保外部依赖镜像（deps-v2）已就绪；未就绪时触发 deps.yml 首次引导并等待回填（CI 专用）。
 
 .DESCRIPTION
 解决"先有鸡还是先有蛋"：fetch-models.ps1 / fetch-runtime.ps1 要求清单已回填且
 自托管 Release 已发布。本脚本把首次引导自动化，日常 CI / Release 零人工步骤：
 
-  1. 远端清单已回填且 deps-v1 Release 资产齐全 → 同步清单到本地并立即返回；
+  1. 远端清单已回填且 deps-v2 Release 资产齐全 → 同步清单到本地并立即返回；
   2. 未就绪且允许引导（push/手动）→ 复用已在途的 deps.yml 运行，或触发
      deps.yml（上游下载一次 → 打包 → 回填清单 → 发布镜像）；
   3. 轮询分支远端清单与 Release 资产，两者都就绪后写入本地工作区并返回；
@@ -62,7 +62,7 @@ if (-not $env:GITHUB_ACTIONS) {
         Write-Host "外部依赖清单已回填（本地模式），无需引导"
         return
     }
-    throw "本地外部依赖清单尚未回填：请先在 GitHub Actions 运行 deps.yml（External Dependencies Mirror），回填提交与 deps-v1 Release 落地后 git pull 即可。"
+    throw "本地外部依赖清单尚未回填：请先在 GitHub Actions 运行 deps.yml（External Dependencies Mirror），回填提交与 deps-v2 Release 落地后 git pull 即可。"
 }
 if (-not $env:GH_TOKEN) { throw "缺少 GH_TOKEN（workflow 步骤需注入 github.token）" }
 
