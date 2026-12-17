@@ -101,12 +101,13 @@ pub fn run(cfg: &Config, wd: &WorkDir) -> Result<String> {
         let gray: Vec<GrayImage> = if debug {
             let probes = hse_video::decode::extract_probe_frames_sized(
                 video, m.duration, 16, cfg.detection.probe_frame_width, &wd.probe_frames(),
-                Some((m.width, m.height)),
+                Some((m.width, m.height)), &cfg.decode,
             ).map_err(|e| { let _ = mf.fail(Stage::M0, &e.to_string()); e })?;
             probes.into_iter().map(|(_, g, _)| g).collect()
         } else {
             hse_video::decode::extract_probe_frames_gray(
-                video, m.duration, 16, cfg.detection.probe_frame_width, Some((m.width, m.height)),
+                video, m.duration, 16, cfg.detection.probe_frame_width,
+                Some((m.width, m.height)), &cfg.decode,
             ).map_err(|e| { let _ = mf.fail(Stage::M0, &e.to_string()); e })?
         };
         // 换算分母取探测帧实际宽度：视频较窄时抽帧只缩不涨，用配置值会反向压缩候选。
@@ -143,6 +144,15 @@ pub fn run(cfg: &Config, wd: &WorkDir) -> Result<String> {
         }
         mf.complete()?;
         return Ok(format!("检测到软字幕轨，已直接导出: {}", out_srt.display()));
+    }
+
+    // 解码方式：解析一次并缓存（M0 探测帧/M1 检测/GUI 预览共用同一计划）。
+    // GPU 请求不可用（编码不支持/设备不存在/硬解探测失败）时回退 CPU 并写入告警。
+    if cfg.decode.wants_gpu() {
+        let plan = hse_video::resolve_decode_plan(video, &cfg.decode);
+        if let Some(reason) = &plan.fallback_reason {
+            mf.warn(format!("GPU 解码不可用，已回退 CPU：{reason}"))?;
+        }
     }
 
     // 磁盘预检（FR-ERR-08）：仅调试模式会落盘大量图像，内存模式跳过体积估算。
@@ -347,9 +357,11 @@ fn run_detection_stream(
             }
         }
     }
-    hse_detect::detect_native_stream(video, meta, roi, &cfg.detection, wd, debug, on_frame, |p| {
-        let _ = mf.set_progress(Stage::M1, p);
-    })
+    hse_detect::detect_native_stream(
+        video, meta, roi, &cfg.detection, &cfg.decode, wd, debug, on_frame, |p| {
+            let _ = mf.set_progress(Stage::M1, p);
+        }
+    )
 }
 
 /// VideoSubFinder 命令行封装（FR-M1-01，仅调试模式调用）。

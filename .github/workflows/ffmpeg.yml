@@ -355,7 +355,7 @@ jobs:
             - 构建配方：`scripts/build-ffmpeg.sh` + `scripts/ffmpeg-versions.sh`
             - 已在 Windows runner 上通过功能冒烟（`scripts/smoke-ffmpeg.ps1`）：
               ffprobe JSON 元数据、seek 单帧、fps+crop+scale 顺序帧流（字节数精确匹配）、
-              mov_text/subrip → SRT 导出（含中文与时间戳往返）、许可与体积门禁。
+              mov_text/subrip → SRT 导出（含中文与时间戳往返）、D3D11VA 编译检查、许可与体积门禁。
             - 许可：LGPL-2.1-or-later；静态链接 dav1d(BSD-2)、zlib(zlib License)、bzip2(BSD-like)。
               归档内 `licenses/` 附全部许可原文，`BUILD-INFO.txt` 附源码 URL、SHA256 与完整 configure 行。
 

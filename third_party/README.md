@@ -19,11 +19,13 @@ third_party/
 
 详细下载清单见 `docs/外部资产准备清单.md`。各子目录内也有独立说明。
 
-一键准备（逐文件字节数 + SHA256 校验）：
+一键准备（逐文件字节数 + SHA256 校验；模型与运行时均从本仓库 `deps-v1` 镜像下载）：
 
 ```powershell
 pwsh scripts/fetch-ffmpeg.ps1 -Dest third_party/ffmpeg
 pwsh scripts/fetch-models.ps1 -Dest third_party/models
+pwsh scripts/fetch-runtime.ps1 -Component ort -Dest third_party/onnxruntime
+pwsh scripts/fetch-runtime.ps1 -Component directml -Dest third_party/onnxruntime
 ```
 
 ## 本地运行时的资产解析顺序

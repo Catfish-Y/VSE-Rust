@@ -12,6 +12,7 @@
 # 组件白名单严格对齐 HSE 实际调用（crates/hse-video）：
 #   - ffprobe -print_format json -show_streams -show_format   → 常见容器 demuxer + parser
 #   - ffmpeg -vf fps,crop,scale,format=rgb24|gray -f rawvideo pipe:1  → 视频解码 + swscale + rawvideo muxer
+#   - ffmpeg -hwaccel d3d11va -hwaccel_device N ...            → D3D11VA 硬件解码（GPU 模式）
 #   - ffmpeg -map 0:s:N -c:s srt out.srt                      → 文字字幕解码器 + subrip 编码器 + srt muxer
 # 其余（编码器、网络协议、设备、滤镜特效、ffplay）全部关闭。
 #
@@ -206,6 +207,15 @@ decoders=(libdav1d h264 hevc vp8 vp9 mpeg1video mpeg2video mpeg4 h263 flv
           vc1 wmv1 wmv2 wmv3 msmpeg4v3 theora mjpeg prores dvvideo dnxhd rv40 svq3 rawvideo)
 # 文字字幕解码（图形字幕 PGS/DVD 不转 SRT，故不启用）
 decoders+=(subrip ass movtext webvtt text realtext)
+# D3D11VA 硬件解码（Windows 自带 d3d11/dxgi，不增第三方依赖）：
+# 仅覆盖白名单内实际可硬解的编码；其余编码由 HSE 在运行时直接走 CPU。
+# d3d11va2 是同一解码器的更新接口变体，一并启用避免新版驱动/编码组合缺省回退。
+hwaccels=(h264_d3d11va h264_d3d11va2
+          hevc_d3d11va hevc_d3d11va2
+          mpeg2_d3d11va mpeg2_d3d11va2
+          vc1_d3d11va vc1_d3d11va2
+          wmv3_d3d11va wmv3_d3d11va2
+          vp9_d3d11va vp9_d3d11va2)
 parsers=(h264 hevc av1 vp8 vp9 mpegvideo mpeg4video mjpeg dnxhd h263 vc1)
 # 只有两种输出：rawvideo 管道抽帧、SRT/WebVTT 软字幕导出。
 # PNG 落盘由 Rust image crate 完成（decode.rs / native.rs），不走 ffmpeg，
@@ -244,7 +254,9 @@ configure_args=(
   --disable-gpl --disable-nonfree
   --enable-swscale --enable-avfilter --enable-libdav1d
   --enable-zlib --enable-bzlib
+  --enable-d3d11va
   --enable-w32threads
+  --enable-hwaccel="$(join "${hwaccels[@]}")"
   --enable-protocol="$(join "${protocols[@]}")"
   --enable-demuxer="$(join "${demuxers[@]}")"
   --enable-decoder="$(join "${decoders[@]}")"
@@ -297,13 +309,15 @@ for f in "${filters[@]}";  do want_enabled "$(echo "${f}_filter"  | tr '[:lower:
 for p in "${parsers[@]}";  do want_enabled "$(echo "${p}_parser"  | tr '[:lower:]' '[:upper:]')"; done
 for b in "${bsfs[@]}";     do want_enabled "$(echo "${b}_bsf"     | tr '[:lower:]' '[:upper:]')"; done
 for p in "${protocols[@]}"; do want_enabled "$(echo "${p}_protocol" | tr '[:lower:]' '[:upper:]')"; done
+want_enabled D3D11VA
+for h in "${hwaccels[@]}"; do want_enabled "$(echo "${h}_hwaccel" | tr '[:lower:]' '[:upper:]')"; done
 echo "  [ok ] 白名单组件全部启用"
 
 # 5.1b 组件名核对：直接回查 configure 的「Unknown option / 未知组件」告警。
 #      白名单里若有一个名字拼错，configure 只打印警告并继续，
 #      上面的 CONFIG_ 检查会因该项根本不存在而失败——这里给出更直白的定位。
 if [ -f "$work/build-ffmpeg/ffbuild/config.log" ]; then
-  if grep -nE 'Unknown (decoder|encoder|muxer|demuxer|filter|parser|bsf|protocol)|WARNING:.*(not found|disabled)' \
+  if grep -nE 'Unknown (decoder|encoder|muxer|demuxer|filter|parser|bsf|protocol|hwaccel)|WARNING:.*(not found|disabled)' \
        "$work/build-ffmpeg/ffbuild/config.log" | head -20; then
     echo "  [note] 上方为 configure 告警，请确认不涉及白名单组件"
   fi

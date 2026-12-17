@@ -31,6 +31,14 @@ export const SETTING_DEFS = [
     default: 0, min: 0, max: 64, step: 1,
     help: "0=自动（逻辑核数一半，2~8）。CPU 模式下调大可提速但占满 CPU；GPU 模式只影响少量回退算子，保持默认即可。",
   },
+  {
+    // 全局生效：M0 探测帧、M1 检测、GUI 预览抽帧等所有视频解码场合。
+    // 选项由后端 list_gpus（DXGI 枚举）动态填充；值：cpu | gpu（默认首卡）| GPU 名称。
+    key: "decodeDevice", group: "hardware", label: "视频解码方式", type: "decode",
+    default: "cpu",
+    dynamic: true,
+    help: "CPU：软件解码（默认，兼容性最好）。GPU：经 D3D11VA 硬件解码（支持 H.264/HEVC/VP9/MPEG-2/VC-1/WMV3），可降低高分辨率视频的解码开销。不支持的编码、显卡或视频会自动回退 CPU，输出结果与 CPU 解码一致；多显卡可选具体设备，默认第一块可用显卡。",
+  },
   // ---- 识别精度/速度 ----
   {
     key: "onnxRecBatch", group: "recognition", label: "识别批大小", type: "number",
@@ -174,6 +182,14 @@ export function toSettingsArg(s) {
   for (const d of SETTING_DEFS) {
     const v = s[d.key];
     if (v === null || v === undefined) continue;
+    if (d.key === "decodeDevice") {
+      // 设置值 → 配置字段：cpu / gpu（默认首卡）/ GPU 名称
+      const dev = String(v);
+      if (dev === "cpu") { arg.decodeMode = "cpu"; arg.decodeGpuName = ""; }
+      else if (dev === "gpu") { arg.decodeMode = "gpu"; arg.decodeGpuName = ""; }
+      else { arg.decodeMode = "gpu"; arg.decodeGpuName = dev; }
+      continue;
+    }
     arg[d.key] = v;
   }
   return arg;

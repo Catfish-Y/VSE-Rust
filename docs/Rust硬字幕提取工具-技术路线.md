@@ -4,7 +4,7 @@
 |---|---|
 | 文档版本 | v1.1（精简整理） |
 | 项目根目录 | `D:/VSCode/VSE-Rust` |
-| 当前状态 | v0.4.0 待发布（代码已完成，CI 验证中）；未闭环项见《未修复项与后续待办.md》 |
+| 当前状态 | v0.5.0（CI / Release 验证中）；未修复项见《未修复项与后续待办.md》 |
 | 参考实现 | VSE 3.1.0（Apache-2.0） |
 | 依据 | 《硬字幕提取混合方案技术设计文档》v1.0、《开发需求清单》v1.0 |
 
@@ -37,7 +37,7 @@ CLI / Tauri 桌面 / HTTP API
 
 | 层 | 选型 |
 |---|---|
-| 解码 / 探测 / 软字幕 | ffmpeg + ffprobe 子进程 rawvideo 管道（纯 std，零 C 绑定） |
+| 解码 / 探测 / 软字幕 | ffmpeg + ffprobe 子进程 rawvideo 管道（纯 std，零 C 绑定）；全局 `decode.mode` 可选 CPU / GPU(D3D11VA)，回退 CPU 保结果一致 |
 | 图像算法 | image/imageproc + 自写 pHash/SSIM/CLAHE/几何变换 |
 | 传统 OCR | ort 2.0.0-rc.10 + PP-OCRv6 ONNX，CPU/DirectML |
 | 本地 VLM | llama.cpp `llama-server` sidecar（常驻、崩溃隔离） |

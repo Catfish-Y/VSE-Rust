@@ -27,9 +27,10 @@ v0.3.0 起不再使用第三方现成包，改为**本仓库按组件白名单�
 - 社区精简包（约 23MB）白名单不匹配：有的缺 `rawvideo` muxer（抽帧直接失败），
   有的缺 `subrip`/`movtext` 解码器（软字幕导出失败）。
 - 自建包只启用 HSE 实际调用的组件（容器 demuxer、视频/文字字幕解码器、
-  `fps`/`crop`/`scale`/`format` 滤镜、`rawvideo`/`srt`/`webvtt` muxer），
+  `fps`/`crop`/`scale`/`format` 滤镜、`rawvideo`/`srt`/`webvtt` muxer，
+  以及依赖 Windows 自带 d3d11/dxgi 的 D3D11VA 硬件解码 hwaccel），
   关闭其余编码器（仅保留 rawvideo/subrip/srt/webvtt）、网络协议、设备与特效滤镜。
-  实测两个 exe 合计 **23.01MB**，相比上述全量包缩减约 **91%**。
+  两个 exe 合计约 **23MB**，相比上述全量包缩减约 **91%**。
 
 构建配方与源码锁定（**唯一事实来源**）：
 
@@ -55,7 +56,8 @@ ONNX Runtime：https://github.com/microsoft/onnxruntime （MIT，随包 DLL 附�
 PP-OCRv6 模型：https://github.com/PaddlePaddle/PaddleOCR （Apache-2.0）。
 随包模型来自 PaddlePaddle 官方 ModelScope 仓库（Apache-2.0），共 6 套：
 `https://www.modelscope.cn/models/PaddlePaddle/PP-OCRv6_{tiny,small,medium}_{det,rec}_onnx` 。
-下载直链与 SHA256 清单见 `scripts/models.psd1`，说明见 `third_party/models/README.md`。
+CI / Release 默认从本仓库自托管镜像 `deps-v1` 下载并逐项校验，不再重复请求上游；
+来源直链与 SHA256 清单见 `scripts/models.psd1`、`scripts/runtime.psd1`，说明见 `third_party/models/README.md`。
 注意须使用带 `_onnx` 后缀的仓库；不带后缀的同名仓库为 Paddle 原生格式，本项目不使用。
 模型替换/自定义目录：设置 recognition.onnx.model_dir 或环境变量 HSE_ONNX_MODEL_DIR；
 ONNX Runtime DLL 位置可用 HSE_ORT_DYLIB_PATH 覆盖（缺省为 exe 同目录 onnxruntime.dll）。

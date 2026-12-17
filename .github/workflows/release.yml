@@ -11,7 +11,7 @@ on:
 
 permissions:
   contents: write
-  actions: read   # 跨 workflow 下载 CI 产物必需
+  actions: write   # 跨 workflow 下载 CI 产物；首次外部依赖镜像引导需 dispatch deps.yml
 
 env:
   CARGO_TERM_COLOR: always
@@ -134,20 +134,19 @@ jobs:
             dist/hse-desktop-windows-x64-setup.exe
           generate_release_notes: true
           body: |
-            ## 本次更新（v0.4.0）
+            ## 本次更新（v0.5.0）
 
-            **默认内存模式**：图像中间产物与任务日志默认不落盘，仅保留 manifest 等
-            KB 级 JSON；在设置中心「调试」开启调试模式（或 CLI `--debug`）后恢复
-            全部中间 PNG 与 `run.log` 落盘。输出字幕按源视频名命名
-            （`output/<视频名>.srt` / `.json`）。
+            **GPU 视频解码（D3D11VA）**：配置新增全局 `decode.mode`，设置中心
+            「硬件加速 → 视频解码方式」可选 CPU（默认）或 GPU。GPU 按显卡友好名称
+            列出本机全部可用设备（多 GPU 可选），覆盖 M0 探测帧、M1 检测与 GUI 预览
+            全部 ffmpeg 解码场景；自建 FFmpeg 启用 H.264/HEVC/VP9/MPEG-2/VC-1/WMV3
+            的 D3D11VA 硬解。不支持的编码、显卡或硬解失败自动回退 CPU 并记录告警，
+            滤镜仍在 CPU 侧执行，输出尺寸与时间轴语义与 CPU 解码一致。
 
-            **效率与检出**：M1 时域中值、帧差、3x3 中值滤波改用 rayon 并行；
-            GUI 预检抽帧并行执行；短字幕判据改为更低全局阈值 + 主体行带高度与
-            单行前景峰值约束，提高 1~3 字短字幕检出同时过滤分散噪点。
-
-            **识别密度三档**：新增 `recognition.ocr_density`，支持 `default`
-            （去重后代表帧）、`adaptive`（短闪句逐帧识别后择优聚合）、
-            `dense`（全部字幕帧逐帧识别并按句聚合去重），GUI 设置附成本说明。
+            **外部依赖自托管镜像**：PP-OCRv6 三档模型、ONNX Runtime 1.22.0、
+            DirectML 1.15.2 改由本仓库 `deps-v1` 镜像分发，仅首次从上游下载并打包，
+            之后 CI/Release 只从镜像拉取并逐文件校验 SHA256，避免重复请求外部链接
+            导致失败或被限流。
 
             ---
 
@@ -213,19 +212,19 @@ jobs:
             exit $code
           }
 
-      - name: Download ONNX Runtime 1.22.0 (与 ort rc.10 配套)
+      # 外部依赖（ORT / 模型）只从自托管镜像 deps-v1 下载；未就绪时自动引导一次
+      - name: Ensure external dependency mirror
         shell: pwsh
-        run: |
-          $ProgressPreference = 'SilentlyContinue'
-          $ver = "1.22.0"
-          Invoke-WebRequest -Uri "https://github.com/microsoft/onnxruntime/releases/download/v$ver/onnxruntime-win-x64-$ver.zip" -OutFile ort.zip
-          Expand-Archive ort.zip -DestinationPath ort-tmp
-          $dll = Get-ChildItem -Recurse ort-tmp -Filter onnxruntime.dll | Select-Object -First 1
-          New-Item -ItemType Directory -Force ci-assets | Out-Null
-          Copy-Item $dll.FullName ci-assets/
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./scripts/resolve-deps.ps1 -AllowBootstrap:$true
 
-      # 三档全下 + 逐文件 SHA256 校验（清单见 scripts/models.psd1）
-      - name: Download PP-OCRv6 models (tiny + small + medium)
+      - name: Fetch ONNX Runtime from mirror (1.22.0, 与 ort rc.10 配套)
+        shell: pwsh
+        run: ./scripts/fetch-runtime.ps1 -Component ort -Dest ci-assets
+
+      # 三档模型：从 deps-v1 镜像归档下载 + 逐文件校验（清单见 scripts/models.psd1）
+      - name: Fetch PP-OCRv6 models from mirror (tiny + small + medium)
         shell: pwsh
         run: ./scripts/fetch-models.ps1 -Dest ci-assets/models
 
@@ -309,6 +308,13 @@ jobs:
           if ($unfilled.Count -gt 0) { throw "FFmpeg 清单仍未回填，无法产出发布包" }
           Write-Host "已同步 $branch 最新 FFmpeg 清单"
 
+      # 外部依赖清单与 deps-v1 镜像（引导回填可能晚于 tag/checkout）
+      - name: Ensure external dependency mirror
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./scripts/resolve-deps.ps1 -AllowBootstrap:$true
+
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -344,46 +350,15 @@ jobs:
         shell: pwsh
         run: ./scripts/fetch-ffmpeg.ps1 -Dest dist/hse -AlsoTo dist/ffmpeg
 
-      - name: Download ONNX Runtime (MIT, win-x64)
+      - name: Fetch ONNX Runtime from mirror (MIT, win-x64)
         shell: pwsh
-        run: |
-          # 版本必须与 ort crate 配套：ort 2.0.0-rc.10 ↔ ONNX Runtime 1.22.x
-          $ProgressPreference = 'SilentlyContinue'
-          $ver = "1.22.0"
-          $url = "https://github.com/microsoft/onnxruntime/releases/download/v$ver/onnxruntime-win-x64-$ver.zip"
-          Invoke-WebRequest -Uri $url -OutFile ort.zip
-          Expand-Archive ort.zip -DestinationPath ort-tmp
-          $dll = Get-ChildItem -Recurse ort-tmp -Filter onnxruntime.dll | Select-Object -First 1
-          New-Item -ItemType Directory -Force dist/ort | Out-Null
-          Copy-Item $dll.FullName dist/hse/
-          Copy-Item $dll.FullName dist/ort/
-          $lic = Get-ChildItem -Recurse ort-tmp -Filter LICENSE | Select-Object -First 1
-          # 与 ci.yml 一致：缺许可即失败。回退路径同样是对外发布，
-          # 合规门禁不能比主路径松（否则 Verify 阶段才报错，白编一遍）。
-          if (-not $lic) { throw "ORT 包内未找到 LICENSE（发布合规要求）" }
-          Copy-Item $lic.FullName dist/hse/ONNXRUNTIME_LICENSE
-          Copy-Item $lic.FullName dist/ort/ONNXRUNTIME_LICENSE
+        run: ./scripts/fetch-runtime.ps1 -Component ort -Dest dist/hse -AlsoTo dist/ort
 
       # DirectML 运行库（GPU 加速，MIT）。ORT 1.22 配套 DirectML 1.15.x；
       # 随包分发保证离线可用（Win10 1903+ 系统自带的版本可能过旧）。
-      - name: Download DirectML runtime (MIT, GPU 加速)
+      - name: Fetch DirectML runtime from mirror (MIT, GPU 加速)
         shell: pwsh
-        run: |
-          $ProgressPreference = 'SilentlyContinue'
-          $dmlVer = "1.15.2"
-          $url = "https://www.nuget.org/api/v2/package/Microsoft.AI.DirectML/$dmlVer"
-          Invoke-WebRequest -Uri $url -OutFile dml.zip
-          Expand-Archive dml.zip -DestinationPath dml-tmp
-          $dml = Get-ChildItem -Recurse dml-tmp -Filter DirectML.dll |
-            Where-Object { $_.FullName -match 'x64-win' } | Select-Object -First 1
-          if (-not $dml) { throw "未找到 x64 DirectML.dll" }
-          New-Item -ItemType Directory -Force dist/dml | Out-Null
-          Copy-Item $dml.FullName dist/hse/
-          Copy-Item $dml.FullName dist/dml/
-          $dmlLic = Get-ChildItem -Recurse dml-tmp -Include LICENSE*, *LICENSE* | Select-Object -First 1
-          if (-not $dmlLic) { throw "DirectML 包内未找到 LICENSE（发布合规要求）" }
-          Copy-Item $dmlLic.FullName dist/hse/DIRECTML_LICENSE
-          Copy-Item $dmlLic.FullName dist/dml/DIRECTML_LICENSE
+        run: ./scripts/fetch-runtime.ps1 -Component directml -Dest dist/hse -AlsoTo dist/dml
 
       # 复用 smoke job 已下载并校验过的三档模型（同一份字节，避免二次下载与版本漂移）
       - name: Download verified models from smoke job

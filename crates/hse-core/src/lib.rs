@@ -1,9 +1,10 @@
 //! hse-core: 契约类型、配置、manifest 状态机、错误码与公共工具。
-//! 本 crate 不依赖任何图像/视频/推理库，保持核心轻量。
+//! 本 crate 不依赖图像/视频/推理库，保持核心轻量。
 
 pub mod config;
 pub mod contract;
 pub mod error;
+pub mod gpu;
 pub mod logging;
 pub mod manifest;
 pub mod proc;

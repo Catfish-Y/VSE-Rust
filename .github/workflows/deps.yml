@@ -1,0 +1,206 @@
+name: External Dependencies Mirror
+
+# 外部依赖自托管镜像（PP-OCRv6 / ONNX Runtime / DirectML）。
+#
+# 仅在以下情况运行：
+#   · 首次合并后（清单/打包脚本变更触发 push），或 CI 的 resolve-deps.ps1 自动 dispatch；
+#   · 依赖升级后手动 dispatch。
+#
+# 流程：从上游下载一次 → 打包精简归档 → 回填清单校验值（[skip ci]）→ 发布 deps-v1。
+# 之后 CI / Release / 本地 fetch 脚本只从本仓库 deps-v1 Release 下载并逐项校验，
+# 不再重复请求 ModelScope / GitHub Releases / NuGet。
+# 本 workflow 不随 v* tag 触发 Release。
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+    paths:
+      - "scripts/models.psd1"
+      - "scripts/runtime.psd1"
+      - "scripts/stage-deps.ps1"
+      - ".github/workflows/deps.yml"
+
+permissions:
+  contents: write
+
+# 同一时间只允许一轮镜像构建/发布，避免并发回填与重复上传
+concurrency:
+  group: deps-mirror
+  cancel-in-progress: false
+
+jobs:
+  stage:
+    name: Stage upstream deps (first time only)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download upstream assets and pack mirror archives
+        shell: pwsh
+        run: ./scripts/stage-deps.ps1 -OutDir dist
+
+      - name: Upload staged archives
+        uses: actions/upload-artifact@v4
+        with:
+          name: deps-mirror-archives
+          path: dist/*.zip
+          retention-days: 14
+          if-no-files-found: error
+
+  backfill:
+    name: Backfill manifests (auto-commit)
+    runs-on: ubuntu-latest
+    needs: stage
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: deps-mirror-archives
+          path: dist
+
+      # 计算归档与归档内文件的实测 Size/SHA256，写回两份 psd1（保留注释与 BOM）。
+      # 模型 12 个文件必须与既有清单逐字节一致，否则视为上游换版并终止。
+      - name: Compute & write manifests
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib, os, re, zipfile
+
+          def zip_info(path):
+              n = os.path.getsize(path)
+              h = hashlib.sha256()
+              with open(path, 'rb') as f:
+                  for chunk in iter(lambda: f.read(1 << 20), b''):
+                      h.update(chunk)
+              files = {}
+              with zipfile.ZipFile(path) as z:
+                  for info in z.infolist():
+                      if info.is_dir():
+                          continue
+                      data = z.read(info.filename)
+                      files[info.filename] = (len(data), hashlib.sha256(data).hexdigest())
+              return n, h.hexdigest(), files
+
+          models_path = 'scripts/models.psd1'
+          runtime_path = 'scripts/runtime.psd1'
+          models_orig = open(models_path, encoding='utf-8-sig').read()
+          runtime_orig = open(runtime_path, encoding='utf-8-sig').read()
+
+          # ---- models ----
+          m_zip = re.search(r"ModelsArchive\s*=\s*'([^']+)'", models_orig).group(1)
+          m_size, m_sha, m_files = zip_info(os.path.join('dist', m_zip))
+          entries = re.findall(
+              r"Repo\s*=\s*'([^']+)';\s*File\s*=\s*'([^']+)';\s*"
+              r"Size\s*=\s*(\d+);\s*Sha256\s*=\s*'([0-9a-fA-F]+)'", models_orig)
+          assert len(entries) == 12, f'models.psd1 条目数异常: {len(entries)}'
+          for repo, name, size, sha in entries:
+              key = f'{repo}/{name}'
+              assert key in m_files, f'归档缺少模型文件: {key}'
+              sz, h = m_files[key]
+              assert sz == int(size) and h == sha.lower(), f'模型与清单不一致（上游可能换版）: {key}'
+          new_models = re.sub(r"(ModelsArchiveSize\s*=\s*)\d+", lambda m: m.group(1) + str(m_size), models_orig)
+          new_models = re.sub(r"(ModelsArchiveSha256\s*=\s*')[^']*(')", lambda m: m.group(1) + m_sha + m.group(2), new_models)
+
+          # ---- runtime ----
+          def update_component(src, block):
+              pat = re.compile(r"(\b" + re.escape(block) + r"\s*=\s*@\{)(.*?)(\n\s*\})", re.S)
+              bm = pat.search(src)
+              assert bm, f'未找到 {block} 块'
+              body = bm.group(2)
+              zip_name = re.search(r"Zip\s*=\s*'([^']+)'", body).group(1)
+              n, sha, files = zip_info(os.path.join('dist', zip_name))
+              names = re.findall(r"Name\s*=\s*'([^']+)';", body)
+              assert names, f'{block} 未找到 Files 条目'
+              nb = re.sub(r"(ZipSize\s*=\s*)\d+", lambda m: m.group(1) + str(n), body)
+              nb = re.sub(r"(ZipSha256\s*=\s*')[^']*(')", lambda m: m.group(1) + sha + m.group(2), nb)
+              for name in names:
+                  assert name in files, f'{block} 归档缺少文件: {name}'
+                  sz, h = files[name]
+                  p = re.compile(r"(@\{\s*Name\s*=\s*'" + re.escape(name) + r"';\s*Size\s*=\s*)\d+(;\s*Sha256\s*=\s*')[^']*(')")
+                  nb, cnt = p.subn(lambda m: m.group(1) + str(sz) + m.group(2) + h + m.group(3), nb)
+                  assert cnt == 1, f'{block} 条目匹配异常: {name} (n={cnt})'
+              return src[:bm.start(2)] + nb + src[bm.end(2):]
+
+          new_runtime = update_component(runtime_orig, 'Ort')
+          new_runtime = update_component(new_runtime, 'DirectMl')
+
+          changed = 0
+          # 必须写回 UTF-8 **带 BOM**：psd1 含中文注释，Windows PowerShell 5.1 无 BOM
+          # 会按系统 ANSI 解码导致解析失败（与 ffmpeg 清单同一坑）。
+          if new_models != models_orig:
+              open(models_path, 'w', encoding='utf-8-sig', newline='\n').write(new_models)
+              changed = 1
+          if new_runtime != runtime_orig:
+              open(runtime_path, 'w', encoding='utf-8-sig', newline='\n').write(new_runtime)
+              changed = 1
+          print('回填完成' if changed else '清单已是最新，无需改动')
+          open('/tmp/changed', 'w').write('1' if changed else '0')
+          PY
+
+      - name: Commit & push (skip ci)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "$(cat /tmp/changed)" != "1" ]; then
+            echo "清单无变化，跳过提交"; exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add scripts/models.psd1 scripts/runtime.psd1
+          git commit -m "chore(deps): 自动回填 deps-v1 外部依赖镜像校验值 [skip ci]"
+          target="${{ github.ref_name }}"
+          for i in 1 2 3; do
+            if git push origin "HEAD:$target"; then exit 0; fi
+            git fetch origin "$target"
+            git rebase "origin/$target" || {
+              git rebase --abort || true
+              echo "rebase 冲突（清单已被并发更新），放弃本次回填"; exit 0;
+            }
+          done
+          echo "推送重试耗尽"; exit 1
+
+  publish:
+    name: Publish external dependencies mirror
+    runs-on: ubuntu-latest
+    needs: [stage, backfill]
+    if: >-
+      needs.stage.result == 'success' &&
+      (needs.backfill.result == 'success' || needs.backfill.result == 'skipped')
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: deps-mirror-archives
+          path: dist
+
+      # 文件名必须与 scripts/models.psd1 / scripts/runtime.psd1 保持一致。
+      - name: Publish deps-v1 (not latest)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: deps-v1
+          name: External Dependencies Mirror (deps-v1)
+          files: |
+            dist/hse-ppocrv6-models.zip
+            dist/onnxruntime-1.22.0-win-x64-hse.zip
+            dist/directml-1.15.2-win-x64-hse.zip
+          body: |
+            HSE 外部依赖的自托管镜像（**不是应用版本发布**，不设为 Latest）。
+
+            本仓库 CI / Release 默认只从这里下载并逐项校验 SHA256，
+            不再重复请求 ModelScope / GitHub Releases / NuGet。
+
+            - **PP-OCRv6**（tiny / small / medium，Apache-2.0）：ModelScope 官方
+              `_onnx` 仓库，6 个仓库 × (`inference.onnx` + `inference.yml`)，共 12 个文件。
+            - **ONNX Runtime 1.22.0**（MIT，与 ort `2.0.0-rc.10` 配套）：
+              `onnxruntime.dll` + `ONNXRUNTIME_LICENSE`。
+            - **DirectML 1.15.2**（MIT，GPU 加速运行库）：
+              `DirectML.dll` + `DIRECTML_LICENSE`。
+
+            校验值（字节数 / SHA256）见 `scripts/models.psd1` 与 `scripts/runtime.psd1`；
+            下载用 `scripts/fetch-models.ps1`、`scripts/fetch-runtime.ps1`。
+          prerelease: false
+          make_latest: false

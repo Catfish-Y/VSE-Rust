@@ -130,6 +130,14 @@ foreach ($k in $need.Keys) {
     Ok "$k 必需组件齐全（$($need[$k] -join ', ')）"
 }
 
+# D3D11VA 编译门禁：GPU 解码依赖 --enable-d3d11va 与 *_d3d11va(2)_hwaccel。
+# 只检查编译能力；实机硬解另见第 5b 节（CI runner 可能无 GPU，不作发布门禁）。
+$hwList = & $ff -hide_banner -hwaccels 2>&1 | Out-String
+if ($hwList -notmatch '(?m)^\s*d3d11va\s*$') {
+    Fail "产物缺少 d3d11va 硬件加速支持（-hwaccels 未列出）"
+}
+Ok "已编译 D3D11VA 硬件解码（-hwaccels 含 d3d11va）"
+
 Head "1. 生成测试样本（用完整版 ffmpeg）"
 # 统一 320x240 / 25fps / 3s，便于精确推算抽帧字节数
 $srcArgs = @('-hide_banner','-loglevel','error','-y','-f','lavfi',
@@ -252,7 +260,29 @@ foreach ($pair in @(@($subMp4, 'mov_text'), @($subMkv, 'subrip'))) {
     Ok "$codec → srt 内容与时间戳往返一致"
 }
 
-Head "6. 体积与依赖"
+Head "6. D3D11VA 实机硬解（尽力而为，不构成发布门禁）"
+# mpeg2video 在 D3D11VA 白名单内；CI runner 可能无 GPU/驱动，失败时跳过。
+$hwOut = Join-Path $WorkDir 'hw_decode.gray'
+$hwErr = Join-Path $WorkDir 'hw_decode.err'
+try {
+    $hw = Start-Process -FilePath $ff -ArgumentList @(
+        '-hide_banner','-loglevel','error','-y',
+        '-hwaccel','d3d11va','-hwaccel_device','0',
+        '-i',$ts,'-frames:v','1','-an','-sn',
+        '-vf','scale=160:90,format=gray',
+        '-f','rawvideo','-pix_fmt','gray','pipe:1'
+    ) -NoNewWindow -Wait -PassThru -RedirectStandardOutput $hwOut -RedirectStandardError $hwErr
+    $len = if (Test-Path $hwOut) { (Get-Item $hwOut).Length } else { 0 }
+    if ($hw.ExitCode -eq 0 -and $len -eq 14400) {
+        Ok "D3D11VA 硬解一帧成功（mpeg2video → 14400 B）"
+    } else {
+        Write-Host "  [skip] 当前环境无可用 D3D11VA 设备（exit=$($hw.ExitCode), bytes=$len），跳过实机硬解；HSE 运行时会自动回退 CPU"
+    }
+} catch {
+    Write-Host "  [skip] D3D11VA 实机冒烟异常: $_"
+}
+
+Head "7. 体积与依赖"
 $sizes = @{}
 foreach ($n in @('ffmpeg.exe','ffprobe.exe')) {
     $sizes[$n] = (Get-Item (Join-Path $Dir $n)).Length

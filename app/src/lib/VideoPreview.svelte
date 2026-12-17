@@ -3,7 +3,7 @@
 
   let {
     videoPath, probe, roi = $bindable(null), probing,
-    previewSrc = null, seekRequest = null, onSeekHandled = null,
+    previewSrc = null, seekRequest = null, onSeekHandled = null, decodeDevice = null,
   } = $props();
 
   // ---- 播放状态 ----
@@ -107,7 +107,9 @@
     if (frameBusy || !videoPath) return;
     frameBusy = true;
     try {
-      const b64 = await invoke("video_frame", { video: videoPath, t, width: 960 });
+      const b64 = await invoke("video_frame", {
+        video: videoPath, t, width: 960, decodeDevice,
+      });
       frameSrc = `data:image/jpeg;base64,${b64}`;
     } catch (e) {
       loadErr = String(e);

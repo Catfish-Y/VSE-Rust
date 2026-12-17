@@ -7,10 +7,12 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Stdio};
 
+use hse_core::config::DecodeConfig;
 use hse_core::error::{HseError, Result};
 use image::{GrayImage, RgbImage};
 
-use crate::{ffmpeg_bin, tool_missing};
+use crate::accel::{append_hwaccel_args, resolve_decode_plan, DecodePlan};
+use crate::{ffmpeg_bin, tail_chars, tool_missing};
 
 /// 一帧彩色原帧 + 时间戳（M1 Pass 2，供去重与 OCR）。
 #[derive(Debug, Clone)]
@@ -81,6 +83,8 @@ pub struct FrameReader {
     expected_frames: Option<u64>,
     start_t: f64,
     finished: bool,
+    /// 当前流是否走 D3D11VA 硬解（仅用于错误提示）
+    hw_decode: bool,
     stderr_buf: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
 }
 
@@ -101,6 +105,8 @@ pub struct FrameReaderSpec<'a> {
     /// true = 输出 rgb24 彩色原帧（M1 Pass 2，供 OCR/去重）；
     /// false = 输出 gray（M1 Pass 1 背景建模，只需灰度，省 2/3 管道带宽）。
     pub color: bool,
+    /// 解码方式（CPU / GPU D3D11VA），覆盖本流所有解码。
+    pub decode: DecodeConfig,
 }
 
 impl FrameReader {
@@ -108,8 +114,12 @@ impl FrameReader {
         if spec.sample_fps <= 0.0 {
             return Err(HseError::ConfigInvalid("sample_fps 必须 > 0".into()));
         }
+        let plan = resolve_decode_plan(spec.video, &spec.decode);
         let mut cmd = hse_core::proc::command_no_window(ffmpeg_bin());
         cmd.args(["-hide_banner", "-loglevel", "error"]);
+        // 硬件解码参数必须位于 -i 之前；不加 -hwaccel_output_format，
+        // 帧会传回系统内存，后面的 fps/crop/scale/format 仍在 CPU 上执行。
+        append_hwaccel_args(&mut cmd, &plan);
         if spec.start_t > 0.0 {
             cmd.args(["-ss", &format!("{:.3}", spec.start_t)]);
         }
@@ -178,6 +188,7 @@ impl FrameReader {
             ),
             start_t: spec.start_t,
             finished: false,
+            hw_decode: plan.is_hw(),
             stderr_buf,
         })
     }
@@ -202,14 +213,17 @@ impl FrameReader {
             Ok(()) => Ok(Some(buf)),
             Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
                 self.finished = true;
-                self.reap();
+                // 正常读完由 ffmpeg 正常退出；若 ffmpeg 异常退出（含硬解失败）必须报错，
+                // 否则截断的视频会被静默当成"字幕更少"继续产出。
+                self.reap()?;
                 Ok(None)
             }
             Err(e) => {
                 self.finished = true;
                 let stderr = self.drain_stderr();
-                self.reap();
-                Err(HseError::external("ffmpeg", format!("管道读取失败: {e}; {stderr}")))
+                let _ = self.reap();
+                let hint = if self.hw_decode { "；GPU 解码失败，可在设置中将视频解码改为 CPU 重试" } else { "" };
+                Err(HseError::external("ffmpeg", format!("管道读取失败: {e}; {stderr}{hint}")))
             }
         }
     }
@@ -260,14 +274,13 @@ impl FrameReader {
 
     fn drain_stderr(&mut self) -> String {
         self.stderr_buf.lock()
-            .map(|g| String::from_utf8_lossy(&g).chars().take(400).collect())
+            .map(|g| tail_chars(&String::from_utf8_lossy(&g), 400))
             .unwrap_or_default()
     }
 
-    fn reap(&mut self) {
-        let _ = self.child.wait();
-        // N5：帧数是 CFR 网格是否成立的可观测指标。理论时间戳只在
-        // 「输出帧数 == 时长 × fps」时可信；偏离即说明容器时间基、
+    fn reap(&mut self) -> Result<()> {
+        let status = self.child.wait();
+        // 帧数契约：输出帧数应贴合 fps 网格；偏离即说明容器时间基、
         // seek 或滤镜链有异常，显式告警而不是静默产出漂移的时间轴。
         if let Some(expect) = self.expected_frames {
             let got = self.next_index;
@@ -277,6 +290,18 @@ impl FrameReader {
                     "帧数与 fps 网格不符，时间戳可能漂移（请检查容器时间基/滤镜链）"
                 );
             }
+        }
+        match status {
+            Ok(st) if !st.success() => {
+                let stderr = self.drain_stderr();
+                let hint = if self.hw_decode { "；GPU 解码失败，可在设置中将视频解码改为 CPU 重试" } else { "" };
+                Err(HseError::external(
+                    "ffmpeg",
+                    format!("解码进程异常退出（{:?}）: {}{hint}", st.code(), stderr.trim()),
+                ))
+            }
+            Ok(_) => Ok(()),
+            Err(e) => Err(HseError::external("ffmpeg", format!("等待解码进程失败: {e}"))),
         }
     }
 }
@@ -338,21 +363,46 @@ pub fn expected_frame_count(duration: Option<f64>, sample_fps: f64) -> Option<u6
 }
 
 /// seek 抽取单帧原始数据（灰度/RGB 共用）。src_size=Some 时免去 ffprobe。
+/// GPU 解码失败时自动回退 CPU 重试一次（预览/探测帧不能因硬解不可用而中断）。
 fn seek_raw(
     video: &Path,
     t: f64,
     out_width: u32,
     rgb: bool,
     src_size: Option<(u32, u32)>,
+    decode: &DecodeConfig,
 ) -> Result<(u32, u32, Vec<u8>)> {
     let (w, h) = match src_size {
         Some((sw, sh)) => out_size_from(sw, sh, out_width),
         None => probe_out_size(video, None, out_width)?,
     };
+    let plan = resolve_decode_plan(video, decode);
+    match seek_raw_with_plan(video, t, out_width, rgb, (w, h), &plan) {
+        Ok(v) => Ok(v),
+        Err(e) if plan.is_hw() => {
+            tracing::warn!(error = %e, "GPU 解码抽帧失败，回退 CPU 重试");
+            seek_raw_with_plan(video, t, out_width, rgb, (w, h), &DecodePlan::cpu())
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn seek_raw_with_plan(
+    video: &Path,
+    t: f64,
+    out_width: u32,
+    rgb: bool,
+    (w, h): (u32, u32),
+    plan: &DecodePlan,
+) -> Result<(u32, u32, Vec<u8>)> {
     let channels = if rgb { 3 } else { 1 };
     let fmt = if rgb { "rgb24" } else { "gray" };
     let mut cmd = hse_core::proc::command_no_window(ffmpeg_bin());
-    cmd.args(["-hide_banner", "-loglevel", "error", "-ss", &format!("{t:.3}"), "-i"])
+    cmd.args(["-hide_banner", "-loglevel", "error"]);
+    // 硬件解码参数同样必须在 -i 之前，且不加 -hwaccel_output_format，
+    // 输出的 scale/format 仍在 CPU 侧执行，结果语义与软件路径一致。
+    append_hwaccel_args(&mut cmd, plan);
+    cmd.args(["-ss", &format!("{t:.3}"), "-i"])
         .arg(video)
         .args(["-frames:v", "1"]);
     // seek 路径同样显式 scale=W:H：`-ss` 会改变滤镜图拓扑，隐式协商会让
@@ -377,7 +427,7 @@ fn seek_raw(
         if let Some(mut e) = child.stderr.take() {
             let _ = e.read_to_string(&mut err);
         }
-        return Err(HseError::external("ffmpeg", format!("seek 抽帧失败: {}", err.chars().take(300).collect::<String>())));
+        return Err(HseError::external("ffmpeg", format!("seek 抽帧失败: {}", tail_chars(&err, 300))));
     }
     if raw.len() < expected {
         return Err(HseError::UnsupportedVideo {
@@ -390,24 +440,41 @@ fn seek_raw(
 }
 
 /// seek 抽取单帧灰度图（M0 探测帧，FR-M0-03）。out_width=0 保持原宽。
-pub fn seek_gray_frame(video: &Path, t: f64, out_width: u32) -> Result<GrayImage> {
-    seek_gray_frame_sized(video, t, out_width, None)
+pub fn seek_gray_frame(video: &Path, t: f64, out_width: u32, decode: &DecodeConfig) -> Result<GrayImage> {
+    seek_gray_frame_sized(video, t, out_width, None, decode)
 }
 
 /// 同 seek_gray_frame，但可传入已知视频尺寸以省去 ffprobe 子进程。
-pub fn seek_gray_frame_sized(video: &Path, t: f64, out_width: u32, src_size: Option<(u32, u32)>) -> Result<GrayImage> {
-    let (w, h, raw) = seek_raw(video, t, out_width, false, src_size)?;
+pub fn seek_gray_frame_sized(
+    video: &Path,
+    t: f64,
+    out_width: u32,
+    src_size: Option<(u32, u32)>,
+    decode: &DecodeConfig,
+) -> Result<GrayImage> {
+    let (w, h, raw) = seek_raw(video, t, out_width, false, src_size, decode)?;
     GrayImage::from_raw(w, h, raw).ok_or_else(|| HseError::Image("seek 帧构造失败".into()))
 }
 
 /// seek 抽取单帧彩色图（GUI 预览用）。out_width=0 保持原宽。
-pub fn seek_rgb_frame(video: &Path, t: f64, out_width: u32) -> Result<image::RgbImage> {
-    seek_rgb_frame_sized(video, t, out_width, None)
+pub fn seek_rgb_frame(
+    video: &Path,
+    t: f64,
+    out_width: u32,
+    decode: &DecodeConfig,
+) -> Result<image::RgbImage> {
+    seek_rgb_frame_sized(video, t, out_width, None, decode)
 }
 
 /// 同 seek_rgb_frame，但可传入已知视频尺寸以省去 ffprobe 子进程。
-pub fn seek_rgb_frame_sized(video: &Path, t: f64, out_width: u32, src_size: Option<(u32, u32)>) -> Result<image::RgbImage> {
-    let (w, h, raw) = seek_raw(video, t, out_width, true, src_size)?;
+pub fn seek_rgb_frame_sized(
+    video: &Path,
+    t: f64,
+    out_width: u32,
+    src_size: Option<(u32, u32)>,
+    decode: &DecodeConfig,
+) -> Result<image::RgbImage> {
+    let (w, h, raw) = seek_raw(video, t, out_width, true, src_size, decode)?;
     image::RgbImage::from_raw(w, h, raw).ok_or_else(|| HseError::Image("seek RGB 帧构造失败".into()))
 }
 
@@ -419,8 +486,9 @@ pub fn extract_probe_frames(
     n: u32,
     out_width: u32,
     out_dir: &Path,
+    decode: &DecodeConfig,
 ) -> Result<Vec<(f64, GrayImage, PathBuf)>> {
-    extract_probe_frames_sized(video, duration, n, out_width, out_dir, None)
+    extract_probe_frames_sized(video, duration, n, out_width, out_dir, None, decode)
 }
 
 /// 同 extract_probe_frames，但可传入已知视频尺寸：整批只探测一次（或零次）。
@@ -431,6 +499,7 @@ pub fn extract_probe_frames_sized(
     out_width: u32,
     out_dir: &Path,
     src_size: Option<(u32, u32)>,
+    decode: &DecodeConfig,
 ) -> Result<Vec<(f64, GrayImage, PathBuf)>> {
     std::fs::create_dir_all(out_dir)?;
     let src = match src_size {
@@ -441,7 +510,7 @@ pub fn extract_probe_frames_sized(
     let last_t = (duration - 0.1).max(0.0);
     for i in 0..n {
         let t = if n <= 1 { 0.0 } else { last_t * (i as f64) / ((n - 1) as f64) };
-        let img = seek_gray_frame_sized(video, t, out_width, Some(src))?;
+        let img = seek_gray_frame_sized(video, t, out_width, Some(src), decode)?;
         let path = out_dir.join(format!("frame_{i:02}_{t:.2}s.png"));
         img.save(&path).map_err(|e| HseError::Image(format!("探测帧保存失败: {e}")))?;
         frames.push((t, img, path));
@@ -456,6 +525,7 @@ pub fn extract_probe_frames_gray(
     n: u32,
     out_width: u32,
     src_size: Option<(u32, u32)>,
+    decode: &DecodeConfig,
 ) -> Result<Vec<GrayImage>> {
     let src = match src_size {
         Some(s) => s,
@@ -465,7 +535,7 @@ pub fn extract_probe_frames_gray(
     let last_t = (duration - 0.1).max(0.0);
     for i in 0..n {
         let t = if n <= 1 { 0.0 } else { last_t * (i as f64) / ((n - 1) as f64) };
-        frames.push(seek_gray_frame_sized(video, t, out_width, Some(src))?);
+        frames.push(seek_gray_frame_sized(video, t, out_width, Some(src), decode)?);
     }
     Ok(frames)
 }
@@ -514,6 +584,7 @@ mod tests {
             expected_duration: None,
             src_size: None,
             color: false,
+            decode: DecodeConfig::default(),
         });
         assert!(r.is_err());
     }

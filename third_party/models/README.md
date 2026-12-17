@@ -3,9 +3,14 @@
 本项目**三档（tiny / small / medium）全部随包**，CI 与 Release 均自动下载，
 用户无需手工准备。本文档同时作为手工下载与校验的依据。
 
-## 权威下载源：ModelScope 官方 ONNX 仓库（Apache-2.0）
+## 默认下载源：本仓库自托管镜像 `deps-v1`（上游为 ModelScope 官方 ONNX 仓库）
 
-> **已于 2026-12-14 逐个实测：12 个文件全部 HTTP 200，字节数与仓库声明精确一致。**
+CI / Release / 本地 `scripts/fetch-models.ps1` 默认只从本仓库 `deps-v1` Release
+下载模型归档（校验归档 + 逐文件字节数与 SHA256），不再每次请求 ModelScope。
+仅 `.github/workflows/deps.yml` 首次引导时用 `-Upstream` 从 ModelScope 下载并发布镜像；
+下方 ModelScope 信息用于说明来源与首次引导校验。
+
+> **上游已于 2026-12-14 逐个实测：12 个文件全部 HTTP 200，字节数与仓库声明精确一致。**
 
 单文件直链模板（`{name}` 见下表，`{file}` 为 `inference.onnx` 或 `inference.yml`）：
 

@@ -41,6 +41,16 @@
     return !gpus.some((g) => g.name.toLowerCase() === String(cur).toLowerCase());
   });
 
+  // 视频解码可用的 GPU：排除软件适配器（WARP/Microsoft Basic Render Driver）
+  let hwGpus = $derived((gpus ?? []).filter((g) => !g.software));
+
+  // 解码方式选中的 GPU 名称在本机不存在时提示（启动时会回退 CPU）
+  let decodeMissing = $derived.by(() => {
+    const cur = settings.decodeDevice;
+    if (!cur || cur === "cpu" || cur === "gpu" || !gpus || gpus.length === 0) return false;
+    return !hwGpus.some((g) => g.name.toLowerCase() === String(cur).toLowerCase());
+  });
+
   function defValue(d) {
     // 后端默认值优先（与 Rust 同源），失败回退前端定义
     if (backendDefaults && d.key in backendDefaults) return backendDefaults[d.key];
@@ -124,7 +134,32 @@
                 {/if}
               </div>
 
-              {#if d.type === "gpu"}
+              {#if d.type === "decode"}
+                {#if gpus === null}
+                  <p class="muted gpu-hint">正在检测本机显卡…</p>
+                {:else}
+                  <select id={`set-${d.key}`} bind:value={settings[d.key]} onchange={persist}>
+                    <option value="cpu">CPU（软件解码）</option>
+                    {#if hwGpus.length > 0}
+                      <option value="gpu">GPU（默认首个可用显卡）</option>
+                      {#each hwGpus as g (g.id)}
+                        <option value={g.name}>GPU · {gpuLabel(g)}</option>
+                      {/each}
+                    {/if}
+                    {#if decodeMissing}
+                      <option value={settings[d.key]}>{settings[d.key]}（本机未找到，将回退 CPU）</option>
+                    {/if}
+                  </select>
+                  {#if hwGpus.length === 0}
+                    <p class="help warn">
+                      未检测到可用于 D3D11VA 的显卡{gpuErr ? `（${gpuErr}）` : ""}，仅可使用 CPU 解码。
+                    </p>
+                  {/if}
+                  {#if decodeMissing}
+                    <p class="help warn">上次选择的显卡在本机不存在，启动时会回退到 CPU 并记录告警。</p>
+                  {/if}
+                {/if}
+              {:else if d.type === "gpu"}
                 {#if gpus === null}
                   <p class="muted gpu-hint">正在检测本机显卡…</p>
                 {:else if gpus.length === 0}

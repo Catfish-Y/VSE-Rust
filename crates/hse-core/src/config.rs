@@ -22,6 +22,34 @@ pub struct Config {
     pub output: OutputConfig,
     #[serde(default)]
     pub artifacts: ArtifactsConfig,
+    #[serde(default)]
+    pub decode: DecodeConfig,
+}
+
+/// 视频解码方式（全局生效：M0 探测帧、M1 检测、GUI 预览抽帧等所有 ffmpeg 解码场合）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DecodeConfig {
+    /// "cpu"（默认，软件解码）| "gpu"（D3D11VA 硬件解码，失败自动回退 CPU）
+    #[serde(default = "dec_mode")]
+    pub mode: String,
+    /// GPU 友好名称（DXGI 适配器描述）。mode=gpu 时生效：
+    /// None/空 = 首块非软件 GPU；指定名称不存在或硬解不可用时回退 CPU 并告警。
+    #[serde(default)]
+    pub gpu_name: Option<String>,
+}
+
+fn dec_mode() -> String { "cpu".into() }
+
+impl Default for DecodeConfig {
+    fn default() -> Self {
+        Self { mode: dec_mode(), gpu_name: None }
+    }
+}
+
+impl DecodeConfig {
+    /// 是否请求 GPU 解码（实际是否生效由 hse_video 的运行时探测决定）。
+    pub fn wants_gpu(&self) -> bool { self.mode == "gpu" }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -430,6 +458,9 @@ impl Config {
         if !matches!(self.artifacts.mode.as_str(), "memory" | "debug") {
             return Err(bad(&format!("artifacts.mode 必须是 memory/debug: {}", self.artifacts.mode)));
         }
+        if !matches!(self.decode.mode.as_str(), "cpu" | "gpu") {
+            return Err(bad(&format!("decode.mode 必须是 cpu/gpu: {}", self.decode.mode)));
+        }
         if !matches!(self.recognition.ocr_density.as_str(), "default" | "adaptive" | "dense") {
             return Err(bad(&format!("recognition.ocr_density 必须是 default/adaptive/dense: {}", self.recognition.ocr_density)));
         }
@@ -561,6 +592,7 @@ impl Config {
             post: PostConfig::default(),
             output: OutputConfig::default(),
             artifacts: ArtifactsConfig::default(),
+            decode: DecodeConfig::default(),
         }
     }
 }
@@ -614,6 +646,31 @@ mod tests {
         assert!(Roi { x: 0, y: 0, width: 0, height: 0 }.align_chroma().is_none());
         // 最小合法：2x2
         assert!(Roi { x: 1, y: 1, width: 3, height: 3 }.align_chroma().is_some());
+    }
+
+    #[test]
+    fn decode_config_defaults_and_validation() {
+        let dir = std::env::temp_dir().join(format!("hse_dec_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let video = dir.join("v.mp4");
+        std::fs::write(&video, b"x").unwrap();
+        let mut cfg = Config::template(&video.to_string_lossy(), &dir.to_string_lossy());
+        assert_eq!(cfg.decode.mode, "cpu");
+        assert!(cfg.decode.gpu_name.is_none());
+        assert!(!cfg.decode.wants_gpu());
+        cfg.decode.mode = "gpu".into();
+        cfg.decode.gpu_name = Some("Some GPU".into());
+        assert!(cfg.decode.wants_gpu());
+        assert!(cfg.validate().is_ok());
+        cfg.decode.mode = "d3d11va".into();
+        assert!(matches!(cfg.validate().unwrap_err(), HseError::ConfigInvalid(_)));
+        // 序列化往返保留 decode 字段
+        cfg.decode.mode = "gpu".into();
+        let s = serde_json::to_string(&cfg).unwrap();
+        let back: Config = serde_json::from_str(&s).unwrap();
+        assert_eq!(back.decode.mode, "gpu");
+        assert_eq!(back.decode.gpu_name.as_deref(), Some("Some GPU"));
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

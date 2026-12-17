@@ -7,9 +7,32 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use base64::Engine;
-use hse_core::config::{Config, Roi};
+use hse_core::config::{Config, DecodeConfig, Roi};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
+
+/// 前端设置值 → 解码配置：`cpu` | `gpu`（默认首块 GPU）| GPU 友好名称。
+fn decode_cfg_from_device(device: Option<&str>) -> DecodeConfig {
+    let v = device.map(str::trim).unwrap_or("");
+    if v.is_empty() || v.eq_ignore_ascii_case("cpu") {
+        DecodeConfig::default()
+    } else if v.eq_ignore_ascii_case("gpu") {
+        DecodeConfig { mode: "gpu".into(), gpu_name: None }
+    } else {
+        DecodeConfig { mode: "gpu".into(), gpu_name: Some(v.to_string()) }
+    }
+}
+
+/// 解码配置 → 前端设置值（与 decode_cfg_from_device 互逆）。
+fn decode_device_from_cfg(cfg: &DecodeConfig) -> String {
+    if !cfg.wants_gpu() {
+        return "cpu".into();
+    }
+    match cfg.gpu_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(name) => name.to_string(),
+        None => "gpu".into(),
+    }
+}
 
 /// ROI 参数（前端传入，与 hse_core::config::Roi 同构）
 #[derive(serde::Deserialize, Clone, Copy)]
@@ -61,24 +84,28 @@ pub struct TaskStatus {
 fn err_str(e: impl std::fmt::Display) -> String { e.to_string() }
 
 /// M0 预检：元数据 + ROI 候选 + 首帧预览（不跑全流水线）。
+/// `decode_device` 为设置中心的解码方式（cpu / gpu / GPU 名称），预检抽帧同样遵循。
 #[tauri::command]
-async fn probe_video(video: String) -> Result<ProbeResult, String> {
+async fn probe_video(video: String, decode_device: Option<String>) -> Result<ProbeResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let path = PathBuf::from(&video);
+        let decode = decode_cfg_from_device(decode_device.as_deref());
         let meta = hse_video::probe_video(&path).map_err(err_str)?;
         let src_size = Some((meta.width, meta.height)); // 元数据已知，后续抽帧免 ffprobe
         // 预览帧：彩色 RGB（JPEG 直接编码），宽 960
-        let preview = hse_video::decode::seek_rgb_frame_sized(&path, (meta.duration * 0.3).min(5.0), 960, src_size)
-            .map_err(err_str)?;
+        let preview = hse_video::decode::seek_rgb_frame_sized(
+            &path, (meta.duration * 0.3).min(5.0), 960, src_size, &decode,
+        ).map_err(err_str)?;
         // ROI 候选：并行抽 8 帧灰度做时域差分（每个 seek 独立 ffmpeg 子进程）
         let mut slots: Vec<Option<image::GrayImage>> = (0..8).map(|_| None).collect();
         let duration = meta.duration;
         let p = path.as_path();
         std::thread::scope(|s| {
             for (i, slot) in slots.iter_mut().enumerate() {
+                let decode = &decode;
                 s.spawn(move || {
                     let t = (duration * (i as f64) / 8.0).min(duration - 0.1).max(0.0);
-                    if let Ok(f) = hse_video::decode::seek_gray_frame_sized(p, t, 960, src_size) {
+                    if let Ok(f) = hse_video::decode::seek_gray_frame_sized(p, t, 960, src_size, decode) {
                         *slot = Some(f);
                     }
                 });
@@ -138,6 +165,9 @@ pub struct SettingsArg {
     // 识别密度与调试模式
     pub ocr_density: Option<String>,
     pub debug_mode: Option<bool>,
+    // 视频解码方式
+    pub decode_mode: Option<String>,
+    pub decode_gpu_name: Option<String>,
     // 检测
     pub search_fps: Option<f64>,
     pub roi_padding: Option<u32>,
@@ -211,6 +241,10 @@ async fn start_extract(
         if let Some(v) = s.ocr_density { cfg.recognition.ocr_density = v; }
         if let Some(v) = s.debug_mode {
             cfg.artifacts.mode = if v { "debug".into() } else { "memory".into() };
+        }
+        if let Some(v) = s.decode_mode { cfg.decode.mode = v; }
+        if let Some(v) = s.decode_gpu_name {
+            cfg.decode.gpu_name = if v.trim().is_empty() { None } else { Some(v) };
         }
     }
     cfg.validate().map_err(err_str)?;
@@ -289,11 +323,18 @@ async fn start_extract(
 /// 按时间抽取彩色预览帧（JPEG base64）。GUI 预览播放器的降级路径：
 /// WebView2 无法直接播放该容器/编码时，用 ffmpeg 抽帧轮播。
 #[tauri::command]
-async fn video_frame(video: String, t: f64, width: Option<u32>) -> Result<String, String> {
+async fn video_frame(
+    video: String,
+    t: f64,
+    width: Option<u32>,
+    decode_device: Option<String>,
+) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let path = PathBuf::from(&video);
         let w = width.unwrap_or(960).clamp(320, 1920);
-        let img = hse_video::decode::seek_rgb_frame(&path, t.max(0.0), w).map_err(err_str)?;
+        let decode = decode_cfg_from_device(decode_device.as_deref());
+        let img = hse_video::decode::seek_rgb_frame(&path, t.max(0.0), w, &decode)
+            .map_err(err_str)?;
         let mut jpeg = Vec::new();
         image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 82)
             .encode_image(&img)
@@ -329,6 +370,7 @@ fn default_settings() -> serde_json::Value {
         "reviewConfidenceThreshold": cfg.recognition.review_confidence_threshold,
         "ocrDensity": cfg.recognition.ocr_density,
         "debugMode": cfg.debug_mode(),
+        "decodeDevice": decode_device_from_cfg(&cfg.decode),
         "searchFps": cfg.detection.search_fps,
         "roiPadding": cfg.detection.roi_padding,
         "minBandHeight": cfg.detection.min_band_height,

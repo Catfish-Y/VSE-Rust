@@ -9,7 +9,7 @@
 
 use std::path::Path;
 
-use hse_core::config::{DetectionConfig, Roi};
+use hse_core::config::{DecodeConfig, DetectionConfig, Roi};
 use hse_core::contract::{FrameRecord, VideoMeta};
 use hse_core::error::{HseError, Result};
 use hse_core::workdir::WorkDir;
@@ -52,19 +52,22 @@ pub fn detect_native(
     meta: &VideoMeta,
     roi: Roi,
     cfg: &DetectionConfig,
+    decode: &DecodeConfig,
     wd: &WorkDir,
     progress: impl FnMut(f64),
 ) -> Result<DetectionOutput> {
-    detect_native_stream(video, meta, roi, cfg, wd, true, |_, _, _| Ok(()), progress)
+    detect_native_stream(video, meta, roi, cfg, decode, wd, true, |_, _, _| Ok(()), progress)
 }
 
 /// 流式检测：每帧有字幕时把（记录, 彩色原帧, 前景掩码）交给回调；
 /// `save_pngs` 为 true 时同时落盘 PNG（调试模式），false 时零图像落盘（内存模式）。
+/// `decode` 覆盖本阶段两次 FrameReader 全部解码（CPU / D3D11VA）。
 pub fn detect_native_stream(
     video: &Path,
     meta: &VideoMeta,
     roi: Roi,
     cfg: &DetectionConfig,
+    decode: &DecodeConfig,
     wd: &WorkDir,
     save_pngs: bool,
     mut on_frame: impl FnMut(&FrameRecord, RgbImage, GrayImage) -> Result<()>,
@@ -87,6 +90,7 @@ pub fn detect_native_stream(
         expected_duration: Some(meta.duration), // 帧数自洽告警基准，不下发 -t
         src_size: Some((roi.width, roi.height)), // ROI 即裁剪后尺寸，免 ffprobe
         color: false, // 背景建模只需灰度
+        decode: decode.clone(),
     })?;
     let mut samples: Vec<GrayImage> = Vec::new();
     while let Some(f) = bg_reader.next_frame()? {
@@ -108,6 +112,7 @@ pub fn detect_native_stream(
         expected_duration: Some(meta.duration), // 帧数自洽告警基准，不下发 -t
         src_size: Some((roi.width, roi.height)),
         color: true, // 原帧保真：供 M2 去重与 M4 OCR
+        decode: decode.clone(),
     })?;
     let (rw, rh) = reader.size();
     let total_px = (rw as usize) * (rh as usize);

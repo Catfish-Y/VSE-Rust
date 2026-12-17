@@ -9,9 +9,18 @@
 #
 # 重要：small 档 ModelScope 版与 bcebos/VSE 旧版是不同模型
 # （rec 类别数 18710 vs 18385），onnx 与 yml 必须同源，严禁混搭。
+#
+# 自托管镜像（deps-v1）：CI / Release 默认只从本仓库 Release 下载模型归档，
+# 不再每次直连 ModelScope；BaseUrl 仅用于 deps.yml 首次引导（fetch-models -Upstream）。
+# ModelsArchiveSize / ModelsArchiveSha256 由 deps.yml 首次打包后自动回填（0/'' = 未回填）。
 @{
-    BaseUrl = 'https://modelscope.cn/api/v1/models/PaddlePaddle'
-    Files   = @(
+    BaseUrl             = 'https://modelscope.cn/api/v1/models/PaddlePaddle'
+    MirrorTag           = 'deps-v1'
+    MirrorBaseUrl       = 'https://github.com/Catfish-Y/VSE-Rust/releases/download/deps-v1'
+    ModelsArchive       = 'hse-ppocrv6-models.zip'
+    ModelsArchiveSize   = 0
+    ModelsArchiveSha256 = ''
+    Files               = @(
         @{ Repo = 'PP-OCRv6_tiny_det_onnx';     File = 'inference.onnx'; Size = 1780590;  Sha256 = '193bab7a04fca699a6c82e6abb5b81bdb28177f0abd4062552b04908dafb19f8' }
         @{ Repo = 'PP-OCRv6_tiny_det_onnx';     File = 'inference.yml';  Size = 883;      Sha256 = '3ac018be6f97499a08faa3bbdeb33640968d9307f6736d152902747a9f259593' }
         @{ Repo = 'PP-OCRv6_tiny_rec_onnx';     File = 'inference.onnx'; Size = 4462639;  Sha256 = '9ef676d6ed3c88256a2d92c640c44f25b0c40947e111b14b8be8f594091563e6' }
