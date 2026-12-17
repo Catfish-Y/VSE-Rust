@@ -16,22 +16,22 @@
         Version     = '1.22.0'
         UpstreamUrl = 'https://github.com/microsoft/onnxruntime/releases/download/v1.22.0/onnxruntime-win-x64-1.22.0.zip'
         Zip         = 'onnxruntime-1.22.0-win-x64-hse.zip'
-        ZipSize     = 0
-        ZipSha256   = ''
+        ZipSize     = 4849244
+        ZipSha256   = 'ac9f7ddf16aad751a6e839c84ea5ef5db5ab684cfd9f72012af7ce4b337b4e6e'
         Files       = @(
-            @{ Name = 'onnxruntime.dll';     Size = 0; Sha256 = '' }
-            @{ Name = 'ONNXRUNTIME_LICENSE'; Size = 0; Sha256 = '' }
+            @{ Name = 'onnxruntime.dll';     Size = 12418080; Sha256 = '579b636403983254346a5c1d80bd28f1519cd1e284cd204f8d4ff41f8d711559' }
+            @{ Name = 'ONNXRUNTIME_LICENSE'; Size = 1094; Sha256 = 'c250d6278f0b47a6439fb7592b08b58a55eb9f535aa49a1db63211c3f982b674' }
         )
     }
     DirectMl      = @{
         Version     = '1.15.2'
         UpstreamUrl = 'https://www.nuget.org/api/v2/package/Microsoft.AI.DirectML/1.15.2'
         Zip         = 'directml-1.15.2-win-x64-hse.zip'
-        ZipSize     = 0
-        ZipSha256   = ''
+        ZipSize     = 9386521
+        ZipSha256   = '090cd0a972b3b445e5e99a401d34b505b804f9ca55563c17ddd9eb4aef4e9788'
         Files       = @(
-            @{ Name = 'DirectML.dll';     Size = 0; Sha256 = '' }
-            @{ Name = 'DIRECTML_LICENSE'; Size = 0; Sha256 = '' }
+            @{ Name = 'DirectML.dll';     Size = 18527264; Sha256 = '18c82a9c06141f7e96241adad1a35bebf4780a72d8eeeb107ec12f748391b3f5' }
+            @{ Name = 'DIRECTML_LICENSE'; Size = 10439; Sha256 = 'a05138e3a085ff60a44881eedfa58dccb03ecc1d7b1f6ae888418e8c2fec4b8d' }
         )
     }
 }

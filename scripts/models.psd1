@@ -18,8 +18,8 @@
     MirrorTag           = 'deps-v1'
     MirrorBaseUrl       = 'https://github.com/Catfish-Y/VSE-Rust/releases/download/deps-v1'
     ModelsArchive       = 'hse-ppocrv6-models.zip'
-    ModelsArchiveSize   = 0
-    ModelsArchiveSha256 = ''
+    ModelsArchiveSize   = 132137808
+    ModelsArchiveSha256 = '66fbcd95d550efc5c2e2a9624d23a3887645c117457ecdf557bdae371e0a0f9b'
     Files               = @(
         @{ Repo = 'PP-OCRv6_tiny_det_onnx';     File = 'inference.onnx'; Size = 1780590;  Sha256 = '193bab7a04fca699a6c82e6abb5b81bdb28177f0abd4062552b04908dafb19f8' }
         @{ Repo = 'PP-OCRv6_tiny_det_onnx';     File = 'inference.yml';  Size = 883;      Sha256 = '3ac018be6f97499a08faa3bbdeb33640968d9307f6736d152902747a9f259593' }
