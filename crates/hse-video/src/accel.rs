@@ -82,7 +82,14 @@ pub fn codec_hw_supported(codec: &str) -> bool {
 /// D3D11VA 8bit 输出 NV12；10/12bit 输出 P010/P016，统一让 scale_d3d11 输出 P010。
 pub fn hw_frame_format(pix_fmt: &str) -> &'static str {
     let p = pix_fmt.trim().to_ascii_lowercase();
-    if p.contains("10") || p.contains("12") || p.contains("16") || p.contains("p010") || p.contains("p016") {
+    // 注意不能简单用 contains("12")：8bit 的 "nv12" 也含 "12"，必须按位深后缀/前缀判断
+    let high_bit = p.starts_with("p010")
+        || p.starts_with("p012")
+        || p.starts_with("p016")
+        || p.contains("10")
+        || p.ends_with("12le")
+        || p.ends_with("12be");
+    if high_bit {
         "p010le"
     } else {
         "nv12"
@@ -286,6 +293,8 @@ mod tests {
         assert_eq!(hw_frame_format("yuv420p10le"), "p010le");
         assert_eq!(hw_frame_format("YUV420P10BE"), "p010le");
         assert_eq!(hw_frame_format("yuv420p12le"), "p010le");
+        assert_eq!(hw_frame_format("p010le"), "p010le");
+        assert_eq!(hw_frame_format("p016le"), "p010le");
         assert_eq!(hw_frame_format(""), "nv12");
     }
 
