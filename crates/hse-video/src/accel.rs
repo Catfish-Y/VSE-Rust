@@ -1,6 +1,6 @@
 //! 视频解码方式解析：CPU 软件解码 / D3D11VA 硬件解码（GPU 侧滤镜 + 仅回读 ROI）。
 //!
-//! ## 解码管线（GPU 模式，需自建 FFmpeg hse4+）
+//! ## 解码管线（GPU 模式，需自建 FFmpeg hse5+）
 //! 1. 保留 D3D11 帧：`-hwaccel d3d11va -hwaccel_device N -hwaccel_output_format d3d11`；
 //!    滤镜链 `fps=F,scale_d3d11=crop(ROI),hwdownload,format=nv12|p010le,format=gray|rgb24`
 //!    在 GPU 上完成 fps 降采样与字幕 ROI 裁剪（VPP 源矩形，1:1 不缩放），

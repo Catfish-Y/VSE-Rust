@@ -120,7 +120,7 @@ fn fmt_of(color: bool) -> &'static str {
 /// `frame_timestamp` 正是这一网格，二者必须同源；GPU 路径中 fps 作用于 d3d11
 /// 帧（只丢帧/改时间戳，不触发回读）。
 ///
-/// GPU 路径（需 FFmpeg hse4+：hwdownload + scale_d3d11 裁剪补丁）：
+/// GPU 路径（需 FFmpeg hse5+：hwdownload + scale_d3d11 裁剪补丁）：
 /// `fps,[scale_d3d11=...crop_ROI],hwdownload,format=sw,[scale],format=out`
 /// ——GPU 上完成降采样与 ROI 裁剪，只回读 ROI 小帧到 CPU；无 ROI 时直接回读采样帧。
 /// CPU 路径保持原 `fps,[crop],[scale],format` 不变。

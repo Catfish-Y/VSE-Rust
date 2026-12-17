@@ -45,7 +45,21 @@
      av_log(ctx, AV_LOG_VERBOSE, "D3D11 video processor successfully configured\n");
      return 0;
  }
-@@ -373,10 +404,12 @@
+@@ -231,6 +262,13 @@
+     hr = s->videoDevice->lpVtbl->CreateVideoProcessorInputView(
+         s->videoDevice, (ID3D11Resource *)d3d11_texture, s->enumerator, &inputViewDesc, &inputView);
+     if (FAILED(hr)) {
++        ///< HSE patch: some drivers (Intel) reject a DXGI_FORMAT value in FourCC
++        ///< (DXGI_ERROR_UNSUPPORTED); FourCC = 0 means "use the texture format".
++        inputViewDesc.FourCC = 0;
++        hr = s->videoDevice->lpVtbl->CreateVideoProcessorInputView(
++            s->videoDevice, (ID3D11Resource *)d3d11_texture, s->enumerator, &inputViewDesc, &inputView);
++    }
++    if (FAILED(hr)) {
+         av_log(ctx, AV_LOG_ERROR, "Failed to create input view: HRESULT 0x%lX\n", hr);
+         ret = AVERROR_EXTERNAL;
+         goto fail;
+@@ -373,10 +411,12 @@
      frames_ctx->sw_format = s->format;
      frames_ctx->width = s->width;
      frames_ctx->height = s->height;
@@ -62,7 +76,7 @@
  
      AVD3D11VAFramesContext *frames_hwctx = frames_ctx->hwctx;
      frames_hwctx->MiscFlags = 0;
-@@ -436,6 +469,10 @@
+@@ -436,6 +476,10 @@
      { "width",  "Output video width",  OFFSET(w_expr), AV_OPT_TYPE_STRING, {.str = "iw"}, .flags = FLAGS },
      { "height", "Output video height", OFFSET(h_expr), AV_OPT_TYPE_STRING, {.str = "ih"}, .flags = FLAGS },
      { "format", "Output video pixel format", OFFSET(format), AV_OPT_TYPE_PIXEL_FMT, { .i64 = AV_PIX_FMT_NONE }, INT_MIN, INT_MAX, .flags=FLAGS },

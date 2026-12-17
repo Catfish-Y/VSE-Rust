@@ -34,8 +34,8 @@
 - `scripts/ffmpeg-asset.psd1` 是 tag / URL / 字节数 / SHA256 的唯一事实来源，必须保留 **UTF-8 with BOM**；WinPS 5.1 无 BOM 会按 ANSI 解码中文注释而解析失败。
 - 首次未回填全自动：CI 探测未回填 → 调用 `ffmpeg.yml` 构建+冒烟+发布 → backfill job 把实测值写回清单并推回分支；等待中的 CI 轮询取新清单。回填提交 message **任何位置都不得出现方括号形式的跳过标记字面量**，否则 GitHub 会跳过整次 push 的 workflow。
 - strip 后跑 `scripts/normalize-pe.py`，归零 PE 的 COFF / debug TimeDateStamp，保证逐字节可复现；BUILD-INFO 用 `<BUILD>` 替代本机绝对路径。
-- 配方变更需递增 Recipe（当前 **hse4**：启用 `hwdownload` + `scale_d3d11` 并应用 `scripts/patches/ffmpeg-scale-d3d11-hse.patch`——单 slice 输出池修复 NV12 纹理数组 `E_INVALIDARG`，新增 `crop_x/crop_y/crop_w/crop_h` 源矩形裁剪），清空 Files 校验值待自动回填；旧 Release 与缓存均按 tag 隔离，新 tag 缺失时 `resolve-ffmpeg.ps1` 会自动触发重编。
-- GPU 解码强制依赖 hse4+：`accel.rs` 使用 `-hwaccel_output_format d3d11` + `fps` + `scale_d3d11` 裁剪 + `hwdownload`；`probe_hw_decode` 走同构滤镜链，旧 FFmpeg（缺滤镜/补丁）会探测失败自动回退 CPU。`seek` 抽帧（M0/GUI 预览）固定 CPU，避免每次新起进程初始化 D3D11。
+- 配方变更需递增 Recipe（当前 **hse5**：启用 `hwdownload` + `scale_d3d11` 并应用 `scripts/patches/ffmpeg-scale-d3d11-hse.patch`——单 slice 输出池修复 NV12 纹理数组 `E_INVALIDARG`，新增 `crop_x/crop_y/crop_w/crop_h` 源矩形裁剪），清空 Files 校验值待自动回填；旧 Release 与缓存均按 tag 隔离，新 tag 缺失时 `resolve-ffmpeg.ps1` 会自动触发重编。
+- GPU 解码强制依赖 hse5+：`accel.rs` 使用 `-hwaccel_output_format d3d11` + `fps` + `scale_d3d11` 裁剪 + `hwdownload`；`probe_hw_decode` 走同构滤镜链，旧 FFmpeg（缺滤镜/补丁）会探测失败自动回退 CPU。`seek` 抽帧（M0/GUI 预览）固定 CPU，避免每次新起进程初始化 D3D11。
 - `ci.yml` 的 ONNX 冒烟只验证 CPU 推理；ORT DLL 是否含 DML 符号由 `stage-deps.ps1` 打包护栏保证，改依赖后需在真机用 `device=gpu` 任务回归一次（日志应出现 `DirectML GPU 会话已建立`，且不再有 `DML EP 注册失败`）。
 
 ## 错误回写（annotations）
