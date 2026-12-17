@@ -35,6 +35,11 @@
 - strip 后跑 `scripts/normalize-pe.py`，归零 PE 的 COFF / debug TimeDateStamp，保证逐字节可复现；BUILD-INFO 用 `<BUILD>` 替代本机绝对路径。
 - 配方变更需递增 Recipe（当前 hse3：启用 D3D11VA 硬件解码），清空 Files 校验值待自动回填；旧 Release 与缓存均按 tag 隔离，新 tag 缺失时 `resolve-ffmpeg.ps1` 会自动触发重编。
 
+## 错误回写（annotations）
+
+- GitHub job 日志下载 API 需 admin 权限，annotations 可公开读取。`scripts/ci-annotate.ps1`（`Invoke-Annotated`）与 `scripts/ci-annotate.sh`（`run_annotated`）在步骤失败时把末尾 40 行输出以 `::error::` 回写；ci / release / ffmpeg / deps 的依赖、构建、冒烟与完整性校验步骤均已接入。
+- 回填逻辑已抽为 `scripts/backfill-deps.py` / `scripts/backfill-ffmpeg.py`；提交推送统一用 `scripts/commit-backfill.sh`（无变化跳过、推送失败 fetch+rebase 重试 3 次、冲突放弃退出 0）。
+
 ## 本机网络
 
 环境注入的 `HTTP(S)_PROXY` 会导致 git/curl 访问 GitHub 出现 SSL EOF / 502 / 超时；用 `env -u HTTP_PROXY -u HTTPS_PROXY -u http_proxy -u https_proxy <cmd>` 直连。`api.github.com` 通常可用，本机无 `gh` CLI；匿名 API 取失败日志会 403，用 `git credential fill` 取凭据后 Bearer 拉取（不回显令牌）。

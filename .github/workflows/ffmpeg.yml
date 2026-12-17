@@ -103,7 +103,9 @@ jobs:
           key: ffmpeg-cross-${{ hashFiles('scripts/ffmpeg-versions.sh') }}
 
       - name: Build lean FFmpeg
-        run: bash scripts/build-ffmpeg.sh dist/ffmpeg
+        run: |
+          source scripts/ci-annotate.sh
+          run_annotated "FFmpeg 交叉编译" bash scripts/build-ffmpeg.sh dist/ffmpeg
 
       # Linux 侧只能做 PE 静态自检（脚本内已做）；这里额外打印回填所需的清单，
       # 便于人工/后续步骤直接抄进 scripts/ffmpeg-asset.psd1。
@@ -176,53 +178,62 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $ref = '${{ inputs.backfill_ref || github.ref_name }}'
-          $b64 = gh api "repos/$env:GITHUB_REPOSITORY/contents/scripts/ffmpeg-asset.psd1?ref=$ref" --jq '.content' 2>$null
-          if ($LASTEXITCODE -eq 0 -and $b64) {
-            [System.IO.File]::WriteAllBytes("scripts/ffmpeg-asset.psd1", [Convert]::FromBase64String(($b64 -join '')))
-            Write-Host "已取 $ref 上的最新清单（可能含并发 run 的回填）"
-          } else {
-            Write-Host "读取远端清单失败，沿用 checkout 快照"
-          }
-          $m = Import-PowerShellDataFile -Path scripts/ffmpeg-asset.psd1
-          $unfilled = @($m.Files | Where-Object { $_.Size -le 0 -or [string]::IsNullOrWhiteSpace($_.Sha256) })
-          $filled = ($unfilled.Count -eq 0)
-          if ($filled) {
-            foreach ($e in $m.Files) {
-              $p = Join-Path "dist/ffmpeg" $e.Name
-              if (-not (Test-Path $p)) { throw "已回填清单中的文件缺失: $($e.Name)" }
-              $len = (Get-Item $p).Length
-              $sha = (Get-FileHash -Path $p -Algorithm SHA256).Hash.ToLower()
-              if ($len -ne $e.Size -or $sha -ne $e.Sha256.ToLower()) {
-                throw "构建产物与已回填清单不一致（$($e.Name)）：构建不可复现或配方已漂移。期望 $($e.Size) B / $($e.Sha256)，实得 $len B / $sha"
-              }
+          . ./scripts/ci-annotate.ps1
+          Invoke-Annotated -Label "FFmpeg 清单比对" -Script {
+            $ref = '${{ inputs.backfill_ref || github.ref_name }}'
+            $b64 = gh api "repos/$env:GITHUB_REPOSITORY/contents/scripts/ffmpeg-asset.psd1?ref=$ref" --jq '.content' 2>$null
+            if ($LASTEXITCODE -eq 0 -and $b64) {
+              [System.IO.File]::WriteAllBytes("scripts/ffmpeg-asset.psd1", [Convert]::FromBase64String(($b64 -join '')))
+              Write-Host "已取 $ref 上的最新清单（可能含并发 run 的回填）"
+            } else {
+              Write-Host "读取远端清单失败，沿用 checkout 快照"
             }
-            Write-Host "本次构建与已回填清单逐字节一致，复用已发布产物"
+            $m = Import-PowerShellDataFile -Path scripts/ffmpeg-asset.psd1
+            $unfilled = @($m.Files | Where-Object { $_.Size -le 0 -or [string]::IsNullOrWhiteSpace($_.Sha256) })
+            $filled = ($unfilled.Count -eq 0)
+            if ($filled) {
+              foreach ($e in $m.Files) {
+                $p = Join-Path "dist/ffmpeg" $e.Name
+                if (-not (Test-Path $p)) { throw "已回填清单中的文件缺失: $($e.Name)" }
+                $len = (Get-Item $p).Length
+                $sha = (Get-FileHash -Path $p -Algorithm SHA256).Hash.ToLower()
+                if ($len -ne $e.Size -or $sha -ne $e.Sha256.ToLower()) {
+                  throw "构建产物与已回填清单不一致（$($e.Name)）：构建不可复现或配方已漂移。期望 $($e.Size) B / $($e.Sha256)，实得 $len B / $sha"
+                }
+              }
+              Write-Host "本次构建与已回填清单逐字节一致，复用已发布产物"
+            }
+            "filled=$($filled.ToString().ToLower())" | Out-File -Append $env:GITHUB_OUTPUT -Encoding ascii
+            Write-Host "清单已回填: $filled"
           }
-          "filled=$($filled.ToString().ToLower())" | Out-File -Append $env:GITHUB_OUTPUT -Encoding ascii
-          Write-Host "清单已回填: $filled"
 
       # 精简包没有编码器，造不出测试样本，必须另备一个完整版 ffmpeg。
       # 这里用官方 BtbN LGPL 构建（只取 ffmpeg.exe，不进发布包）。
       - name: Fetch full ffmpeg (仅用于生成测试样本)
         shell: pwsh
         run: |
-          $ProgressPreference = 'SilentlyContinue'
-          $url = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-lgpl.zip"
-          Invoke-WebRequest -Uri $url -OutFile full.zip -TimeoutSec 900
-          Expand-Archive full.zip -DestinationPath full-tmp
-          $ff = Get-ChildItem -Recurse full-tmp -Filter ffmpeg.exe | Select-Object -First 1
-          if (-not $ff) { throw "未找到完整版 ffmpeg.exe" }
-          New-Item -ItemType Directory -Force ci-assets | Out-Null
-          Copy-Item $ff.FullName ci-assets/ffmpeg-full.exe
+          . ./scripts/ci-annotate.ps1
+          Invoke-Annotated -Label "拉取完整版 FFmpeg（测试样本）" -Script {
+            $ProgressPreference = 'SilentlyContinue'
+            $url = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-lgpl.zip"
+            Invoke-WebRequest -Uri $url -OutFile full.zip -TimeoutSec 900
+            Expand-Archive full.zip -DestinationPath full-tmp
+            $ff = Get-ChildItem -Recurse full-tmp -Filter ffmpeg.exe | Select-Object -First 1
+            if (-not $ff) { throw "未找到完整版 ffmpeg.exe" }
+            New-Item -ItemType Directory -Force ci-assets | Out-Null
+            Copy-Item $ff.FullName ci-assets/ffmpeg-full.exe
+          }
 
       # 关键门禁：字节数精确匹配 + 字幕内容往返一致 + 许可与体积检查。
       # 精简包最容易出的问题（缺 rawvideo muxer / 缺字幕解码器）都在这里暴露。
       - name: Functional smoke (HSE 全部调用形态)
         shell: pwsh
         run: |
-          ./scripts/smoke-ffmpeg.ps1 -Dir dist/ffmpeg -FfmpegForFixtures ci-assets/ffmpeg-full.exe
-          if ($LASTEXITCODE -ne 0) { throw "FFmpeg 功能冒烟失败" }
+          . ./scripts/ci-annotate.ps1
+          Invoke-Annotated -Label "FFmpeg 功能冒烟" -Script {
+            ./scripts/smoke-ffmpeg.ps1 -Dir dist/ffmpeg -FfmpegForFixtures ci-assets/ffmpeg-full.exe
+            if ($LASTEXITCODE -ne 0) { throw "FFmpeg 功能冒烟失败" }
+          }
 
       - name: Upload verified archive
         uses: actions/upload-artifact@v4
@@ -260,62 +271,16 @@ jobs:
 
       - name: Compute & write manifest
         run: |
-          set -euo pipefail
-          archive="${{ needs.cross.outputs.archive }}"
-          rm -rf x && mkdir x
-          unzip -q "dl/$archive" -d x
-          python3 - <<'PY'
-          import hashlib, os, re
-          path = 'scripts/ffmpeg-asset.psd1'
-          src = open(path, encoding='utf-8-sig').read()
-          names = re.findall(r"Name\s*=\s*'([^']+)'", src)
-          assert names, 'psd1 中未找到 Files 条目'
-          changed = False
-          for name in names:
-              p = os.path.join('x', name)
-              size = os.path.getsize(p)
-              sha = hashlib.sha256(open(p, 'rb').read()).hexdigest()
-              # 只替换该条目行内的 Size/Sha256，保留对齐与其余内容
-              pat = re.compile(
-                  r"(@\{\s*Name\s*=\s*'" + re.escape(name) + r"';\s*Size\s*=\s*)\d+(;\s*Sha256\s*=\s*')[^']*(')",
-              )
-              new, n = pat.subn(lambda m: f"{m.group(1)}{size}{m.group(2)}{sha}{m.group(3)}", src)
-              assert n == 1, f'条目匹配异常: {name} (n={n})'
-              if new != src:
-                  changed = True
-              src = new
-          # 必须写回 UTF-8 **带 BOM**：psd1 含中文注释，Windows PowerShell 5.1 的
-          # Import-PowerShellDataFile 在无 BOM 时按系统 ANSI 解码，中文乱码直接
-          # 导致"无法分析为 PowerShell 数据文件"（本机实测）。原文件带 BOM，
-          # 读时用 utf-8-sig 已剥掉，写回必须补上，否则回填提交会毒化整条链路。
-          open(path, 'w', encoding='utf-8-sig', newline='\n').write(src)
-          print('回填完成' if changed else '清单已是最新，无需改动')
-          open('/tmp/changed', 'w').write('1' if changed else '0')
-          PY
+          source scripts/ci-annotate.sh
+          run_annotated "回填 ffmpeg 清单" python3 scripts/backfill-ffmpeg.py "dl/${{ needs.cross.outputs.archive }}"
 
       - name: Commit & push (skip ci)
         run: |
-          set -euo pipefail
-          if [ "$(cat /tmp/changed)" != "1" ]; then
-            echo "清单无变化，跳过提交"; exit 0
-          fi
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add scripts/ffmpeg-asset.psd1
-          git commit -m "chore(ffmpeg): 自动回填 ${{ needs.cross.outputs.tag }} 产物校验值 [skip ci]"
-          # 推回目标分支（tag 场景由调用方传 backfill_ref=默认分支）；
-          # 分支可能在构建期间前进（其他 push / 并发回填），rebase 重试。
-          # psd1 若被并发改动则放弃——等待中的 CI 会用新清单。
-          target="${{ inputs.backfill_ref || github.ref_name }}"
-          for i in 1 2 3; do
-            if git push origin "HEAD:$target"; then exit 0; fi
-            git fetch origin "$target"
-            git rebase "origin/$target" || {
-              git rebase --abort || true
-              echo "rebase 冲突（清单已被并发更新），放弃本次回填"; exit 0;
-            }
-          done
-          echo "推送重试耗尽"; exit 1
+          source scripts/ci-annotate.sh
+          run_annotated "提交 ffmpeg 回填" bash scripts/commit-backfill.sh \
+            "chore(ffmpeg): 自动回填 ${{ needs.cross.outputs.tag }} 产物校验值 [skip ci]" \
+            "${{ inputs.backfill_ref || github.ref_name }}" \
+            scripts/ffmpeg-asset.psd1
 
   publish:
     name: Publish lean FFmpeg release

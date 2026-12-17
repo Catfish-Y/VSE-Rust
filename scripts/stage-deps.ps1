@@ -117,19 +117,22 @@ try {
     $dml = $runtime.DirectMl
     $dmlStage = Join-Path $work 'dml-stage'
     New-Item -ItemType Directory -Force $dmlStage | Out-Null
-    $dmlZip = Join-Path $work 'directml-upstream.nupkg'
+    $dmlZip = Join-Path $work 'directml-upstream.zip'
     $dmlTmp = Join-Path $work 'dml-x'
     Get-UpstreamFile -Url ([string]$dml.UpstreamUrl) -OutFile $dmlZip -Label "DirectML $($dml.Version)"
     Expand-Archive -Path $dmlZip -DestinationPath $dmlTmp -Force
     $dmlDll = Get-ChildItem -Recurse $dmlTmp -Filter 'DirectML.dll' -File |
         Where-Object { $_.FullName -match 'x64-win' } | Sort-Object FullName | Select-Object -First 1
     if (-not $dmlDll) { throw "DirectML NuGet 包内未找到 x64-win DirectML.dll" }
-    $dmlLic = Join-Path $dmlTmp 'LICENSE.txt'
-    if (-not (Test-Path $dmlLic)) {
+    # 统一取 FileInfo（不能混用字符串路径与 FileInfo，否则 .FullName 可能为 $null）
+    $dmlLicPath = Join-Path $dmlTmp 'LICENSE.txt'
+    if (Test-Path $dmlLicPath) {
+        $dmlLic = Get-Item $dmlLicPath
+    } else {
         $dmlLic = Get-ChildItem -Recurse $dmlTmp -File |
             Where-Object { $_.Name -like '*LICENSE*' } | Sort-Object FullName | Select-Object -First 1
-        if (-not $dmlLic) { throw "DirectML NuGet 包内未找到 LICENSE（发布合规要求）" }
     }
+    if (-not $dmlLic) { throw "DirectML NuGet 包内未找到 LICENSE（发布合规要求）" }
     Copy-Item $dmlDll.FullName (Join-Path $dmlStage 'DirectML.dll')
     Copy-Item $dmlLic.FullName (Join-Path $dmlStage 'DIRECTML_LICENSE')
     New-DeterministicZip -Root $dmlStage -Destination (Join-Path $OutDir ([string]$dml.Zip))
