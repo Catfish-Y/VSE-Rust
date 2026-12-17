@@ -105,7 +105,7 @@ Ok "许可配置检查通过"
 $need = @{
     '-decoders' = @('h264','hevc','libdav1d','vp9','mpeg4','mpeg2video','subrip','mov_text','rawvideo')
     '-muxers'   = @('rawvideo','srt')
-    '-filters'  = @('fps','crop','scale','format','hwdownload','scale_d3d11')
+    '-filters'  = @('fps','crop','scale','format','hwdownload','scale_d3d11','scale_d3d12','setparams')
     '-demuxers' = @('mov','matroska','mpegts','avi')
     # srt 与 subrip 是独立编码器：probe.rs 用 -c:s srt，二者都必须在
     '-encoders' = @('rawvideo','subrip','srt')
@@ -130,13 +130,16 @@ foreach ($k in $need.Keys) {
     Ok "$k 必需组件齐全（$($need[$k] -join ', ')）"
 }
 
-# D3D11VA 编译门禁：GPU 解码依赖 --enable-d3d11va 与 *_d3d11va(2)_hwaccel。
-# 只检查编译能力；实机硬解另见第 5b 节（CI runner 可能无 GPU，不作发布门禁）。
+# D3D12VA（默认）+ D3D11VA（回退）编译门禁：依赖 --enable-d3d12va /
+# --enable-d3d11va 与对应的 *_d3d12va / *_d3d11va(2) hwaccel。
+# 只检查编译能力；实机硬解另见第 6 节（CI runner 可能无 GPU，不作发布门禁）。
 $hwList = & $ff -hide_banner -hwaccels 2>&1 | Out-String
-if ($hwList -notmatch '(?m)^\s*d3d11va\s*$') {
-    Fail "产物缺少 d3d11va 硬件加速支持（-hwaccels 未列出）"
+foreach ($hwName in @('d3d11va','d3d12va')) {
+    if ($hwList -notmatch "(?m)^\s*$hwName\s*$") {
+        Fail "产物缺少 $hwName 硬件加速支持（-hwaccels 未列出）"
+    }
 }
-Ok "已编译 D3D11VA 硬件解码（-hwaccels 含 d3d11va）"
+Ok "已编译 D3D12VA + D3D11VA 硬件解码（-hwaccels 含 d3d12va、d3d11va）"
 
 Head "1. 生成测试样本（用完整版 ffmpeg）"
 # 统一 320x240 / 25fps / 3s，便于精确推算抽帧字节数
@@ -260,12 +263,34 @@ foreach ($pair in @(@($subMp4, 'mov_text'), @($subMkv, 'subrip'))) {
     Ok "$codec → srt 内容与时间戳往返一致"
 }
 
-Head "6. D3D11VA 实机硬解链（GPU 侧 fps+裁剪+回读，尽力而为，不构成发布门禁）"
-# mpeg2video 在 D3D11VA 白名单内；CI runner 可能无 GPU/驱动，失败时跳过。
-# 与 hse-video 的 GPU 路径同构：d3d11 输出格式 → GPU fps → scale_d3d11 裁剪 200x60
-# → hwdownload → CPU gray，1 帧 = 200*60 = 12000 B。
-$hwOut = Join-Path $WorkDir 'hw_decode.gray'
-$hwErr = Join-Path $WorkDir 'hw_decode.err'
+Head "6. D3D12VA / D3D11VA 实机硬解链（GPU 侧 fps+裁剪+回读，尽力而为，不构成发布门禁）"
+# mpeg2video 在白名单内；CI runner 可能无 GPU/驱动，失败时跳过。
+# 与 hse-video 的 GPU 路径同构（ROI 200x60 → 1 帧 gray = 12000 B）：
+#   D3D12VA（默认）：d3d12 输出 → GPU fps → scale_d3d12 裁剪 → hwdownload → setparams → gray
+#   D3D11VA（回退）：d3d11 输出 → GPU fps → scale_d3d11 裁剪 → hwdownload → gray
+$hwOut12 = Join-Path $WorkDir 'hw_decode_d3d12.gray'
+$hwErr12 = Join-Path $WorkDir 'hw_decode_d3d12.err'
+try {
+    $hw12 = Start-Process -FilePath $ff -ArgumentList @(
+        '-hide_banner','-loglevel','error','-y',
+        '-hwaccel','d3d12va','-hwaccel_device','0','-hwaccel_output_format','d3d12',
+        '-i',$ts,'-frames:v','1','-an','-sn',
+        '-vf','fps=5,scale_d3d12=width=200:height=60:format=nv12:crop_x=60:crop_y=170:crop_w=200:crop_h=60,hwdownload,format=nv12,setparams=range=unknown:colorspace=unknown:color_primaries=unknown:color_trc=unknown,format=gray',
+        '-f','rawvideo','-pix_fmt','gray','pipe:1'
+    ) -NoNewWindow -Wait -PassThru -RedirectStandardOutput $hwOut12 -RedirectStandardError $hwErr12
+    $len = if (Test-Path $hwOut12) { (Get-Item $hwOut12).Length } else { 0 }
+    if ($hw12.ExitCode -eq 0 -and $len -eq 12000) {
+        Ok "D3D12VA GPU 滤镜链一帧成功（mpeg2video → scale_d3d12 crop → hwdownload → 12000 B）"
+    } else {
+        $e12 = if (Test-Path $hwErr12) { (Get-Content $hwErr12 -Raw -ErrorAction SilentlyContinue) } else { '' }
+        Write-Host "  [skip] 当前环境无可用 D3D12VA 设备或滤镜链（exit=$($hw12.ExitCode), bytes=$len）：$($e12 -replace '\r?\n',' ')"
+    }
+} catch {
+    Write-Host "  [skip] D3D12VA 实机冒烟异常: $_"
+}
+
+$hwOut = Join-Path $WorkDir 'hw_decode_d3d11.gray'
+$hwErr = Join-Path $WorkDir 'hw_decode_d3d11.err'
 try {
     $hw = Start-Process -FilePath $ff -ArgumentList @(
         '-hide_banner','-loglevel','error','-y',

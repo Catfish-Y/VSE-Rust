@@ -12,8 +12,9 @@
 # 组件白名单严格对齐 HSE 实际调用（crates/hse-video）：
 #   - ffprobe -print_format json -show_streams -show_format   → 常见容器 demuxer + parser
 #   - ffmpeg -vf fps,crop,scale,format=rgb24|gray -f rawvideo pipe:1  → 视频解码 + swscale + rawvideo muxer
-#   - ffmpeg -hwaccel d3d11va -hwaccel_device N -hwaccel_output_format d3d11
-#            -vf fps=F,scale_d3d11=...:crop_x=..,hwdownload,format=nv12,...
+#   - ffmpeg -hwaccel d3d12va -hwaccel_device N -hwaccel_output_format d3d12
+#            -vf fps=F,scale_d3d12=...:crop_x=..,hwdownload,format=nv12,setparams=...,format=...
+#            （D3D11VA 回退链同构：d3d11va + scale_d3d11）
 #                                                            → GPU 侧 fps/裁剪 + 回读 + CPU 滤镜（GPU 模式）
 #   - ffmpeg -map 0:s:N -c:s srt out.srt                      → 文字字幕解码器 + subrip 编码器 + srt muxer
 # 其余（编码器、网络协议、设备、滤镜特效、ffplay）全部关闭。
@@ -89,21 +90,24 @@ unpack "$work/downloads/dav1d-${DAV1D_VERSION}.tar.xz" "$work/src/dav1d"
 unpack "$work/downloads/zlib-${ZLIB_VERSION}.tar.gz"   "$work/src/zlib"
 unpack "$work/downloads/bzip2-${BZIP2_VERSION}.tar.gz" "$work/src/bzip2"
 
-# ── 1b. HSE 补丁：scale_d3d11 裁剪参数 + 单 slice 输出池 ─────────────────────
-# 上游 9.1 的 scale_d3d11 输出池用 Texture2D 数组（ArraySize=10），而 D3D11 对
-# NV12/P010 数组 + RENDER_TARGET 一律返回 E_INVALIDARG（Intel/NVIDIA 均失败），
-# 滤镜初始化即报 "Could not create the texture"；同时它没有裁剪参数。
-# 补丁让 VPP 使用单 slice 纹理并支持 crop_x/crop_y/crop_w/crop_h 源矩形裁剪，
-# 供 HSE 在 GPU 侧只回读字幕 ROI。补丁同时是 LGPL 要求的修改源码/说明。
-ffmpeg_patch="$root/scripts/patches/ffmpeg-scale-d3d11-hse.patch"
-if [ -f "$ffmpeg_patch" ]; then
-  say "应用 HSE FFmpeg 补丁"
+# ── 1b. HSE 补丁：scale_d3d11 / scale_d3d12 裁剪参数 ────────────────────────
+# scale_d3d11（hse4/hse5，D3D11VA 回退链）：上游 9.1 输出池用 Texture2D 数组
+# （ArraySize=10），而 D3D11 对 NV12/P010 数组 + RENDER_TARGET 一律返回
+# E_INVALIDARG（Intel/NVIDIA 均失败），且它没有裁剪参数。补丁改为单 slice 纹理
+# 并支持 crop_x/crop_y/crop_w/crop_h 源矩形裁剪（同时是 LGPL 要求的修改说明）。
+# scale_d3d12（hse6，D3D12VA 默认链）：上游 9.1 只有缩放、无裁剪参数；补丁在
+# VPP Transform 中用 SourceRectangle 裁剪 ROI，并修正宽高比字段为方形像素，
+# 使 GPU 侧完成 1:1 ROI 裁剪后只回读 ROI 小帧（D3D12 输出池无需 D3D11 的
+# 数组 workaround，也不存在 Intel FourCC 输入视图问题）。
+say "应用 HSE FFmpeg 补丁"
+for ffmpeg_patch in "$root"/scripts/patches/ffmpeg-scale-d3d11-hse.patch                    "$root"/scripts/patches/ffmpeg-scale-d3d12-hse.patch; do
+  [ -f "$ffmpeg_patch" ] || continue
   if patch -p1 -d "$work/src/ffmpeg" --dry-run -R -sf < "$ffmpeg_patch" >/dev/null 2>&1; then
-    echo "  [ok ] 补丁已应用"
+    echo "  [ok ] 补丁已应用: $(basename "$ffmpeg_patch")"
   else
     patch -p1 -d "$work/src/ffmpeg" < "$ffmpeg_patch"
   fi
-fi
+done
 
 # ── 2. 工具链 ───────────────────────────────────────────────────────────────
 say "准备交叉工具链"
@@ -225,10 +229,12 @@ decoders=(libdav1d h264 hevc vp8 vp9 mpeg1video mpeg2video mpeg4 h263 flv
           vc1 wmv1 wmv2 wmv3 msmpeg4v3 theora mjpeg prores dvvideo dnxhd rv40 svq3 rawvideo)
 # 文字字幕解码（图形字幕 PGS/DVD 不转 SRT，故不启用）
 decoders+=(subrip ass movtext webvtt text realtext)
-# D3D11VA 硬件解码（Windows 自带 d3d11/dxgi，不增第三方依赖）：
-# 仅覆盖白名单内实际可硬解的编码；其余编码由 HSE 在运行时直接走 CPU。
-# d3d11va2 是同一解码器的更新接口变体，一并启用避免新版驱动/编码组合缺省回退。
-hwaccels=(h264_d3d11va h264_d3d11va2
+# D3D12VA（默认）+ D3D11VA（回退）硬件解码（Windows 自带 d3d12/d3d11/dxgi，
+# 不增第三方依赖）：仅覆盖白名单内实际可硬解的编码；其余编码由 HSE 在运行时
+# 直接走 CPU。d3d11va2 是同一解码器的更新接口变体，一并启用避免新版驱动/
+# 编码组合缺省回退；d3d12va 无 2 变体。
+hwaccels=(h264_d3d12va hevc_d3d12va mpeg2_d3d12va vc1_d3d12va wmv3_d3d12va vp9_d3d12va
+          h264_d3d11va h264_d3d11va2
           hevc_d3d11va hevc_d3d11va2
           mpeg2_d3d11va mpeg2_d3d11va2
           vc1_d3d11va vc1_d3d11va2
@@ -252,7 +258,7 @@ bsfs=(h264_mp4toannexb hevc_mp4toannexb extract_extradata vp9_superframe_split)
 # 写进 --enable-filter 会被 filter 掉并触发 "did not match anything" 告警。
 filters=(fps crop scale format null aformat anull atrim trim
          hflip vflip rotate transpose alphamerge
-         hwdownload scale_d3d11)
+         hwdownload scale_d3d11 scale_d3d12 setparams)
 protocols=(file pipe)
 
 join() { local IFS=,; echo "$*"; }
@@ -273,7 +279,7 @@ configure_args=(
   --disable-gpl --disable-nonfree
   --enable-swscale --enable-avfilter --enable-libdav1d
   --enable-zlib --enable-bzlib
-  --enable-d3d11va
+  --enable-d3d11va --enable-d3d12va
   --enable-w32threads
   --enable-hwaccel="$(join "${hwaccels[@]}")"
   --enable-protocol="$(join "${protocols[@]}")"
@@ -329,6 +335,7 @@ for p in "${parsers[@]}";  do want_enabled "$(echo "${p}_parser"  | tr '[:lower:
 for b in "${bsfs[@]}";     do want_enabled "$(echo "${b}_bsf"     | tr '[:lower:]' '[:upper:]')"; done
 for p in "${protocols[@]}"; do want_enabled "$(echo "${p}_protocol" | tr '[:lower:]' '[:upper:]')"; done
 want_enabled D3D11VA
+want_enabled D3D12VA
 for h in "${hwaccels[@]}"; do want_enabled "$(echo "${h}_hwaccel" | tr '[:lower:]' '[:upper:]')"; done
 echo "  [ok ] 白名单组件全部启用"
 
@@ -412,6 +419,7 @@ cp "$work/src/bzip2/LICENSE"           "$out/licenses/bzip2-LICENSE"
   echo "        https://sourceware.org/pub/bzip2/bzip2-${BZIP2_VERSION}.tar.gz sha256 ${BZIP2_SHA256}"
   echo "Recipe: scripts/build-ffmpeg.sh (Catfish-Y/VSE-Rust)"
   echo "Patch: scripts/patches/ffmpeg-scale-d3d11-hse.patch (scale_d3d11: single-slice pool for NV12/P010 + crop_x/crop_y/crop_w/crop_h)"
+  echo "Patch: scripts/patches/ffmpeg-scale-d3d12-hse.patch (scale_d3d12: SourceRectangle ROI crop + square pixel aspect)"
   # Configure 行里的绝对路径（$work = 仓库内 build/ffmpeg-cross）随构建环境变化：
   # CI 是 /home/runner/work/...，本机是各自的工作区路径。写进产物会让
   # BUILD-INFO.txt 的 SHA256 因环境而异，破坏"同配方逐字节可复现"。

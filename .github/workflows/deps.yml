@@ -34,7 +34,7 @@ jobs:
     name: Stage upstream deps (first time only)
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Download upstream assets and pack mirror archives
         shell: pwsh
@@ -43,7 +43,7 @@ jobs:
           Invoke-Annotated -Label "外部依赖镜像打包" -Script { ./scripts/stage-deps.ps1 -OutDir dist }
 
       - name: Upload staged archives
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: deps-mirror-archives
           path: dist/*.zip
@@ -55,9 +55,9 @@ jobs:
     runs-on: ubuntu-latest
     needs: stage
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: deps-mirror-archives
           path: dist
@@ -87,16 +87,16 @@ jobs:
       needs.stage.result == 'success' &&
       (needs.backfill.result == 'success' || needs.backfill.result == 'skipped')
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: deps-mirror-archives
           path: dist
 
       # 文件名必须与 scripts/models.psd1 / scripts/runtime.psd1 保持一致。
       - name: Publish deps-v2 (not latest)
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: deps-v2
           name: External Dependencies Mirror (deps-v2)

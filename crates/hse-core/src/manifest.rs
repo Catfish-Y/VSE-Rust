@@ -63,6 +63,17 @@ impl Default for StageState {
     }
 }
 
+/// 本次任务实际调用的运行设备（GUI 预览下方两行状态显示）。
+/// decode 示例：`D3D12VA@Intel(R) UHD Graphics 630` / `D3D11VA@...`（回退）/ `CPU`；
+/// ocr 示例：`DirectML@Intel(R) UHD Graphics 630`（GPU 友好名与设置界面一致）/ `CPU` / `llama-server（本地 VLM）`。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ocr: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Manifest {
     pub task_id: String,
@@ -71,6 +82,9 @@ pub struct Manifest {
     pub stages: BTreeMap<String, StageState>,
     #[serde(default)]
     pub warnings: Vec<String>,
+    /// 运行设备（实际/目标），缺省兼容旧 manifest。
+    #[serde(default)]
+    pub runtime: RuntimeInfo,
     /// 影响 M3 及之后产物的配置指纹（如 grid.enabled / runtime）。
     /// 续跑时不一致则重置 M3–M6，避免复用错误模式的缓存。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -113,6 +127,7 @@ impl Manifest {
                 status: "pending".into(),
                 stages,
                 warnings: Vec::new(),
+                runtime: RuntimeInfo::default(),
                 config_hash: None,
                 detect_hash: None,
                 strip_hash: None,
@@ -252,6 +267,49 @@ impl Manifest {
         self.reset_stages(from);
     }
 
+    /// 写入视频解码设备标签（有变化才落盘）。GUI 轮询 manifest 变化即刷新显示。
+    pub fn set_runtime_decode(&mut self, label: &str) -> Result<()> {
+        if self.runtime.decode.as_deref() != Some(label) {
+            self.runtime.decode = Some(label.to_string());
+            self.save()?;
+        }
+        Ok(())
+    }
+
+    /// 写入字幕识别设备标签（有变化才落盘）。
+    pub fn set_runtime_ocr(&mut self, label: &str) -> Result<()> {
+        if self.runtime.ocr.as_deref() != Some(label) {
+            self.runtime.ocr = Some(label.to_string());
+            self.save()?;
+        }
+        Ok(())
+    }
+
+    /// 标记为已取消：运行中的阶段记为失败（原因=用户终止），任务状态 cancelled。
+    /// 已完成阶段保持 done，便于后续续跑。
+    pub fn mark_cancelled(&mut self) -> Result<()> {
+        for st in self.stages.values_mut() {
+            if st.status == StageStatus::Running {
+                st.status = StageStatus::Failed;
+                st.error = Some("用户已终止任务".into());
+                st.progress = None;
+            }
+        }
+        self.status = "cancelled".into();
+        self.save()
+    }
+
+    /// 按 manifest 路径就地标记取消（流水线外层在收到 Cancelled 后调用）。
+    pub fn mark_file_cancelled(path: &Path) -> Result<()> {
+        if !path.is_file() {
+            return Ok(());
+        }
+        let text = std::fs::read_to_string(path)?;
+        let mut m: Manifest = serde_json::from_str(&text)?;
+        m.path = path.to_path_buf();
+        m.mark_cancelled()
+    }
+
     pub fn warn(&mut self, msg: impl Into<String>) -> Result<()> {
         let msg = msg.into();
         tracing::warn!("{msg}");
@@ -356,6 +414,37 @@ mod tests {
         std::fs::write(&p, serde_json::to_string(&legacy).unwrap()).unwrap();
         let old = Manifest::load_or_create(&p, "t3", "a.mp4").unwrap();
         assert!(old.preflight_ver.is_none());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn runtime_info_and_cancelled_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("hse_cancel_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("manifest.json");
+        let mut m = Manifest::load_or_create(&p, "t4", "a.mp4").unwrap();
+        // 旧 manifest 无 runtime 字段也能加载（serde default）
+        let legacy = r#"{"task_id":"t","video":"a","status":"pending","stages":{}}"#;
+        let lm: Manifest = serde_json::from_str(legacy).unwrap();
+        assert_eq!(lm.runtime, RuntimeInfo::default());
+        m.set_runtime_decode("D3D11VA@Intel(R) UHD Graphics 630").unwrap();
+        m.set_runtime_ocr("CPU").unwrap();
+        m.start(Stage::M1).unwrap();
+        m.mark_cancelled().unwrap();
+        let re = Manifest::load_or_create(&p, "t4", "a.mp4").unwrap();
+        assert_eq!(re.status, "cancelled");
+        assert_eq!(re.runtime.decode.as_deref(), Some("D3D11VA@Intel(R) UHD Graphics 630"));
+        assert_eq!(re.runtime.ocr.as_deref(), Some("CPU"));
+        assert_eq!(re.status_of(Stage::M1), StageStatus::Failed);
+        // 文件级标记（流水线外层用）
+        let p2 = dir.join("m2.json");
+        let mut m2 = Manifest::load_or_create(&p2, "t5", "a.mp4").unwrap();
+        m2.start(Stage::M4).unwrap();
+        Manifest::mark_file_cancelled(&p2).unwrap();
+        let text = std::fs::read_to_string(&p2).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v["status"], "cancelled");
+        assert_eq!(v["stages"]["M4"]["status"], "failed");
         std::fs::remove_dir_all(&dir).ok();
     }
 

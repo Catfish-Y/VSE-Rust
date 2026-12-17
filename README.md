@@ -13,12 +13,13 @@
   - **v0.3.0 识别质量修正**：OCR 输入改为**彩色原帧的字幕区域裁切**（此前误送前景二值掩码，丢失笔画与颜色信息）；M2 去重改为**前景区域加权**比对，掩码只用于加权、不再作为识别输入
   - **质量档 `llama-server` / `openai`**：GLM-OCR Q4 本地 sidecar 或外部 OpenAI 兼容 API，网格拼图识别
 - **三种形态**：CLI（`hse.exe`）、HTTP API（`hse-server.exe`，axum）、桌面 GUI（Tauri 2 + Svelte 5）
-- **桌面 GUI**：**支持把视频文件直接拖放到主界面选片**（Tauri 原生拖放事件，格式校验 + 拖放反馈，也可点击「选择视频」）+ 可播放预览（播放/暂停/逐帧/进度条跳转，暂停时框选字幕区域；WebView2 不支持的编码自动降级 ffmpeg 抽帧）+ **设置中心**（23 项精度/速度/调试参数，含中文影响说明，单项/全部可恢复默认；**GPU 按显卡名称选择**，不再手填设备序号）+ 结果条目点击回跳预览核对
-- **视频解码加速**：配置 `decode.mode` / 设置中心「视频解码方式」可选 CPU（默认）或 GPU（D3D11VA，按显卡友好名称列出本机可用设备；支持 H.264/HEVC/VP9/MPEG-2/VC-1/WMV3）。GPU 路径在 GPU 侧完成 `fps` 降采样与字幕 ROI 裁剪（VPP 源矩形）后只回读 ROI 小帧到 CPU，时间轴与 CPU 解码一致（像素为硬解/swscale 路径，存在 ≤1 灰阶级差异）；需随包 FFmpeg 为 hse5+（含 `hwdownload`/`scale_d3d11` 与裁剪补丁）。不支持的编码、显卡或硬解失败自动回退 CPU 并记录告警。仅 M1 检测全片顺序解码生效，M0 探测帧与 GUI 预览的 seek 抽帧固定走 CPU（每次新起进程初始化 GPU 设备反而更慢）
+- **桌面 GUI**：**支持把视频文件直接拖放到主界面选片**（Tauri 原生拖放事件，格式校验 + 拖放反馈，也可点击「选择视频」）+ 可播放预览（播放/暂停/逐帧/进度条跳转，暂停时框选字幕区域；WebView2 不支持的编码自动降级 ffmpeg 抽帧）+ **设置中心**（23 项精度/速度/调试参数，含中文影响说明，单项/全部可恢复默认；**GPU 按显卡名称选择**，不再手填设备序号）+ 结果条目点击回跳预览核对 + **终止任务**（弹窗确认后协作式停止，保留已完成阶段缓存）+ 预览框下方两行实时显示视频解码/字幕识别实际调用设备：视频解码按实际后端显示 `D3D12VA@<显卡名称>` / `D3D11VA@<显卡名称>`（回退）/ `CPU`，字幕识别显示 `DirectML@<显卡名称>` / `CPU`（协议名均取真实生效值，写死 D3D11VA 的情况已修复）+ 设置中心「缓存与维护」一键清除全部历史任务存储
+- **视频解码加速**：配置 `decode.mode` / 设置中心「视频解码方式」可选 CPU（默认）或 GPU（**默认 D3D12VA，探测失败自动回退 D3D11VA，仍失败回退 CPU**；按显卡友好名称列出本机可用设备；支持 H.264/HEVC/VP9/MPEG-2/VC-1/WMV3）。GPU 路径在 GPU 侧完成 `fps` 降采样与字幕 ROI 裁剪（VPP 源矩形）后只回读 ROI 小帧到 CPU，时间轴与 CPU 解码一致（硬解与 CPU 解码的 NV12/P010 帧逐字节一致，回读后像素仅有极小缩放/取整差异）；主链需随包 FFmpeg 为 hse6+（含 `d3d12va`/`scale_d3d12`/`setparams` 与补齐裁剪补丁），旧版 hse5 会自动回退 D3D11VA（`scale_d3d11` 裁剪链）。不支持的编码、显卡或硬解失败自动降级并记录告警。仅 M1 检测全片顺序解码生效，M0 探测帧与 GUI 预览的 seek 抽帧固定走 CPU（实测 8 次 4K seek CPU 8.5s vs D3D12VA 11.1s，每次新起进程初始化 GPU 设备反而更慢）
 - **v0.3.1 质量修复**：修正 ffmpeg crop 色度取偶导致的中间产物图像斜切/截断交换、OCR 阅读顺序不确定、时间轴采样间隔脱钩等 7 项缺陷，以及水印误抹字幕首尾字、det 输入双轴拉伸、网格假笔画等 5 项次要问题（详见提交 `6622fdd`）
+- **v0.6.0 GPU 管线与交互增强**：GPU 解码默认走 D3D12VA、失败回退 D3D11VA（自建 FFmpeg 配方 hse6：启用 d3d12va hwaccel + `scale_d3d12`/`setparams` 与 ROI 裁剪补丁，GPU 侧裁剪只回读小帧）；识别批大小改为跨条带合并后分批、`rec_batch` 上限 1000（此前单条带单文本框导致批恒为 1）；新增「终止任务」（协作式停止、保留已完成阶段）与设置中心「缓存与维护」一键清除历史任务；主界面实时显示真实生效的解码/识别设备（`D3D12VA@`/`D3D11VA@`/`CPU`、`DirectML@`/`CPU`）；CI/Release 改为单次 tauri 构建并升级 action 至 Node 24
 - **v0.5.1 GPU 硬解与 DirectML 推理修复**：新增全局 `decode.mode`（CPU / GPU D3D11VA，按显卡友好名称选择本机设备），自建 FFmpeg 配方 hse5（D3D11VA 硬解 + GPU 侧 `fps` 降采样与 ROI 裁剪 + `hwdownload`，只回读 ROI 小帧）；ONNX Runtime 改用 DirectML 版（NuGet `Microsoft.ML.OnnxRuntime.DirectML` 1.22.0，修复 GPU 推理静默回退 CPU 的假阳性）；PP-OCRv6 / ONNX Runtime / DirectML 由本仓库 `deps-v2` 镜像分发，仅首次从上游下载
 - **v0.4.0 效率与体验**：默认内存模式不再落盘中间图像与任务日志（设置中心「调试」或 `--debug` 可恢复全量落盘）；字幕按源视频名输出；M1 中值/差分/滤波 rayon 并行、GUI 预检抽帧并行、短字幕检出阈值优化；新增 `default / adaptive / dense` 三档识别密度
-- **许可干净**：ffmpeg 为**本仓库自建的精简 LGPL 构建**（按 HSE 实际调用做组件白名单，含 D3D11VA 硬件解码与 GPU 侧裁剪滤镜，补丁源码见 `scripts/patches/`，约 23 MB，原第三方全量包 265.62MB，缩减约 91%）；ONNX Runtime DirectML 版 MIT；DirectML MIT；PP-OCRv6 Apache-2.0；GPLv2 的 VideoSubFinder 仅作可选外挂、不随包分发（见 `THIRD_PARTY_NOTICES.md`）
+- **许可干净**：ffmpeg 为**本仓库自建的精简 LGPL 构建**（按 HSE 实际调用做组件白名单，含 D3D12VA + D3D11VA 硬件解码与 GPU 侧裁剪滤镜，补丁源码见 `scripts/patches/`，约 23 MB，原第三方全量包 265.62MB，缩减约 91%）；ONNX Runtime DirectML 版 MIT；DirectML MIT；PP-OCRv6 Apache-2.0；GPLv2 的 VideoSubFinder 仅作可选外挂、不随包分发（见 `THIRD_PARTY_NOTICES.md`）
 
 ## 文档索引
 
@@ -32,7 +33,7 @@
 ```
 crates/
   hse-core/       契约 struct、配置、manifest 状态机、工作目录、错误码
-  hse-video/      M0 预检（ffprobe）+ ffmpeg rawvideo 管道解码（CPU / D3D11VA）
+  hse-video/      M0 预检（ffprobe）+ ffmpeg rawvideo 管道解码（CPU / GPU：D3D12VA 默认，D3D11VA 回退）
   hse-detect/     M1 自研探测器（时域中值 + 差分）+ ROI 候选
   hse-strip/      M2 去重（pHash/SSIM）→ 分句 → 条带排版
   hse-grid/       M3 网格编排（VLM 档用；onnx 档强制逐条带 1x1）
@@ -131,7 +132,7 @@ GUI：选择视频（**直接把文件拖进窗口**或点击右上角「选择�
   - **回退路径**：无可用 CI 产物时，独立 **smoke job 前置**（全部单测 + **三档** ONNX 冒烟），
     任一档失败则不构建、不发布
 - **ffmpeg.yml**（构建配方变更 / 手动）：交叉编译 → PE 静态自检 →
-  Windows 功能冒烟（抽帧字节数精确匹配、软字幕内容往返、hwdownload/scale_d3d11 滤镜与 D3D11VA GPU 滤镜链检查、许可与体积门禁）→ 独立 tag 发布
+  Windows 功能冒烟（抽帧字节数精确匹配、软字幕内容往返、hwdownload/scale_d3d11/scale_d3d12/setparams 滤镜与 D3D12VA/D3D11VA GPU 滤镜链检查、许可与体积门禁）→ 独立 tag 发布
 
 便携包与安装器同源同字节（同一 job、同一次编译），这是 Release 复用产物的前提。
 

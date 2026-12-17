@@ -32,7 +32,8 @@ pub struct Config {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DecodeConfig {
-    /// "cpu"（默认，软件解码）| "gpu"（D3D11VA 硬件解码，失败自动回退 CPU）
+    /// "cpu"（默认，软件解码）| "gpu"（GPU 硬件解码：默认 D3D12VA，探测失败回退
+    /// D3D11VA，两者都不可用时回退 CPU）
     #[serde(default = "dec_mode")]
     pub mode: String,
     /// GPU 友好名称（DXGI 适配器描述）。mode=gpu 时生效：
@@ -528,6 +529,9 @@ impl Config {
                 if o.rec_batch == 0 {
                     return Err(bad("recognition.onnx.rec_batch 必须 > 0"));
                 }
+                if o.rec_batch > 1000 {
+                    return Err(bad("recognition.onnx.rec_batch 应在 1..=1000（过大易爆显存/内存）"));
+                }
                 if !matches!(o.device.as_str(), "auto" | "gpu" | "cpu") {
                     return Err(bad(&format!("recognition.onnx.device 必须是 auto/gpu/cpu: {}", o.device)));
                 }
@@ -699,6 +703,12 @@ mod tests {
         cfg.recognition.onnx.det_tier = "small".into();
         // rec_batch=0 → E1003
         cfg.recognition.onnx.rec_batch = 0;
+        assert!(matches!(cfg.validate().unwrap_err(), HseError::ConfigInvalid(_)));
+        cfg.recognition.onnx.rec_batch = 8;
+        // rec_batch 上限 1000：1000 通过、1001 → E1003
+        cfg.recognition.onnx.rec_batch = 1000;
+        assert!(cfg.validate().is_ok());
+        cfg.recognition.onnx.rec_batch = 1001;
         assert!(matches!(cfg.validate().unwrap_err(), HseError::ConfigInvalid(_)));
         cfg.recognition.onnx.rec_batch = 8;
         // model_dir 不存在 → E1003

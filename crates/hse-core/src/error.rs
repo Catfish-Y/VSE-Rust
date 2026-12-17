@@ -29,6 +29,9 @@ pub enum HseError {
     #[error("[E1008] 模型或运行时未就绪: {0}")]
     EngineNotReady(String),
 
+    #[error("[E1009] 任务已终止")]
+    Cancelled,
+
     #[error("[E2001] IO 错误: {0}")]
     Io(#[from] std::io::Error),
 
@@ -50,6 +53,7 @@ impl HseError {
             Self::ServiceUnavailable(_) => "E1006",
             Self::DiskSpace { .. } => "E1007",
             Self::EngineNotReady(_) => "E1008",
+            Self::Cancelled => "E1009",
             Self::Io(_) => "E2001",
             Self::Json(_) => "E2002",
             Self::Image(_) => "E2003",
@@ -67,6 +71,7 @@ impl HseError {
             Self::ServiceUnavailable(_) => 15,
             Self::DiskSpace { .. } => 16,
             Self::EngineNotReady(_) => 17,
+            Self::Cancelled => 18,
             _ => 1,
         }
     }

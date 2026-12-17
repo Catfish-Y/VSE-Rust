@@ -37,13 +37,13 @@ export const SETTING_DEFS = [
     key: "decodeDevice", group: "hardware", label: "视频解码方式", type: "decode",
     default: "cpu",
     dynamic: true,
-    help: "CPU：软件解码（默认，兼容性最好）。GPU：经 D3D11VA 硬件解码（支持 H.264/HEVC/VP9/MPEG-2/VC-1/WMV3），在 GPU 侧完成检测抽帧与字幕区域裁剪后只回读小图，仅对 M1 检测生效（M0 探测帧与预览抽帧固定用 CPU，避免每次初始化 GPU 设备反而更慢）。不支持的编码、显卡或硬解失败会自动回退 CPU，时间轴与 CPU 解码一致（像素可能有 ≤1 灰阶级差异）。",
+    help: "CPU：软件解码（默认，兼容性最好）。GPU：默认经 D3D12VA 硬件解码（失败自动回退 D3D11VA，仍失败回退 CPU；支持 H.264/HEVC/VP9/MPEG-2/VC-1/WMV3），在 GPU 侧完成检测抽帧与字幕区域裁剪后只回读小图，仅对 M1 检测生效（M0 探测帧与预览抽帧固定用 CPU，避免每次初始化 GPU 设备反而更慢）。不支持的编码、显卡或硬解失败会自动降级，时间轴与 CPU 解码一致（硬解与 CPU 解码帧逐字节一致，回读后像素可能有极小差异）。",
   },
   // ---- 识别精度/速度 ----
   {
     key: "onnxRecBatch", group: "recognition", label: "识别批大小", type: "number",
-    default: 8, min: 1, max: 64, step: 1,
-    help: "一次送入识别模型的文本行数量。调大吞吐更高（GPU 收益明显），但占用更多内存/显存；识别结果不受影响。",
+    default: 8, min: 1, max: 1000, step: 1,
+    help: "跨条带合并后一次送入 rec 模型的文本行数量（批内按最长行补宽）。调大 GPU 吞吐更高、显存占用同步上升；过大可能爆显存或变慢，一般 8~64 足够，4K 大批量可试 128~500（上限 1000）。识别结果不受影响。",
   },
   {
     key: "onnxDetShortSide", group: "recognition", label: "检测输入短边(px)", type: "number",

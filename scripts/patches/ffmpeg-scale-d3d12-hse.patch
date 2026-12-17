@@ -1,0 +1,67 @@
+--- a/libavfilter/vf_scale_d3d12.c
++++ b/libavfilter/vf_scale_d3d12.c
+@@ -66,6 +66,9 @@
+     DXGI_FORMAT input_format;
+     DXGI_FORMAT output_format;
+ 
++    /* HSE patch: source crop rectangle in input pixels (crop_w/h <= 0 = full input). */
++    int crop_x, crop_y, crop_w, crop_h;
++
+     /* Color space and frame rate */
+     DXGI_COLOR_SPACE_TYPE input_colorspace;
+     AVRational input_framerate;
+@@ -244,6 +247,18 @@
+     av_log(ctx, AV_LOG_VERBOSE, "Configuring D3D12 video processor: %dx%d -> %dx%d\n",
+            s->input_width, s->input_height, s->width, s->height);
+ 
++    /* HSE patch: validate the source crop rectangle before creating the processor. */
++    if (s->crop_w <= 0) s->crop_w = s->input_width;
++    if (s->crop_h <= 0) s->crop_h = s->input_height;
++    if (s->crop_x < 0 || s->crop_y < 0 || s->crop_w <= 0 || s->crop_h <= 0 ||
++        s->crop_x + s->crop_w > s->input_width || s->crop_y + s->crop_h > s->input_height) {
++        av_log(ctx, AV_LOG_ERROR, "Invalid crop rectangle (%d,%d %dx%d) for input %dx%d\n",
++               s->crop_x, s->crop_y, s->crop_w, s->crop_h, s->input_width, s->input_height);
++        return AVERROR(EINVAL);
++    }
++    av_log(ctx, AV_LOG_VERBOSE, "D3D12 video processor crop: (%d,%d) %dx%d -> %dx%d\n",
++           s->crop_x, s->crop_y, s->crop_w, s->crop_h, s->width, s->height);
++
+     hr = ID3D12Device_QueryInterface(s->device, &IID_ID3D12VideoDevice, (void **)&s->video_device);
+     if (FAILED(hr)) {
+         av_log(ctx, AV_LOG_ERROR, "Failed to get D3D12 video device interface: HRESULT 0x%lX\n", hr);
+@@ -310,8 +325,9 @@
+     D3D12_VIDEO_PROCESS_INPUT_STREAM_DESC processor_input_desc = {
+         .Format                 = s->input_format,
+         .ColorSpace             = s->input_colorspace,
+-        .SourceAspectRatio      = { s->input_width, s->input_height },
+-        .DestinationAspectRatio = { s->width, s->height },
++        /* HSE patch: square pixels; Crop ROI -> output uses SourceRectangle below. */
++        .SourceAspectRatio      = { 1, 1 },
++        .DestinationAspectRatio = { 1, 1 },
+         .FrameRate              = { s->input_framerate.num, s->input_framerate.den },
+         .StereoFormat           = D3D12_VIDEO_FRAME_STEREO_FORMAT_NONE,
+         .FieldType              = D3D12_VIDEO_FIELD_TYPE_NONE,
+@@ -576,8 +592,10 @@
+     D3D12_VIDEO_PROCESS_INPUT_STREAM_ARGUMENTS input_args = {0};
+ 
+     input_args.InputStream[0].pTexture2D = input_resource;
+-    input_args.Transform.SourceRectangle.right       = s->input_width;
+-    input_args.Transform.SourceRectangle.bottom      = s->input_height;
++    input_args.Transform.SourceRectangle.left        = s->crop_x;
++    input_args.Transform.SourceRectangle.top         = s->crop_y;
++    input_args.Transform.SourceRectangle.right       = s->crop_x + s->crop_w;
++    input_args.Transform.SourceRectangle.bottom      = s->crop_y + s->crop_h;
+     input_args.Transform.DestinationRectangle.right  = s->width;
+     input_args.Transform.DestinationRectangle.bottom = s->height;
+     input_args.Transform.Orientation = D3D12_VIDEO_PROCESS_ORIENTATION_DEFAULT;
+@@ -813,6 +831,10 @@
+     { "w",  "Output video width",       OFFSET(w_expr), AV_OPT_TYPE_STRING,    {.str = "iw"}, .flags = FLAGS },
+     { "h", "Output video height",       OFFSET(h_expr), AV_OPT_TYPE_STRING,    {.str = "ih"}, .flags = FLAGS },
+     { "format", "Output video pixel format", OFFSET(format), AV_OPT_TYPE_PIXEL_FMT, { .i64 = AV_PIX_FMT_NONE }, INT_MIN, INT_MAX, .flags=FLAGS },
++    { "crop_x", "Source crop X offset", OFFSET(crop_x), AV_OPT_TYPE_INT, {.i64 = 0}, 0, INT_MAX, .flags = FLAGS },
++    { "crop_y", "Source crop Y offset", OFFSET(crop_y), AV_OPT_TYPE_INT, {.i64 = 0}, 0, INT_MAX, .flags = FLAGS },
++    { "crop_w", "Source crop width (0 = full input width)", OFFSET(crop_w), AV_OPT_TYPE_INT, {.i64 = 0}, 0, INT_MAX, .flags = FLAGS },
++    { "crop_h", "Source crop height (0 = full input height)", OFFSET(crop_h), AV_OPT_TYPE_INT, {.i64 = 0}, 0, INT_MAX, .flags = FLAGS },
+     { NULL }
+ };
+ 

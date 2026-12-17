@@ -39,7 +39,7 @@
             {:else if st.status === "skipped"}
               跳过
             {:else if st.status === "failed"}
-              <span class="err">失败</span>
+              <span class="err">{st.error && st.error.includes("终止") ? "已终止" : "失败"}</span>
             {:else}
               等待
             {/if}
@@ -57,6 +57,8 @@
     {/if}
     {#if manifest.status === "failed"}
       <div class="err failed-box">任务失败，详见工作目录 logs/run.log</div>
+    {:else if manifest.status === "cancelled"}
+      <div class="warn failed-box">任务已终止；已完成阶段的缓存已保留</div>
     {/if}
   {/if}
 </div>

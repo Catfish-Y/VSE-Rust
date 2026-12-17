@@ -18,6 +18,7 @@ pub mod sidecar;
 use std::collections::HashMap;
 use std::path::Path;
 
+use hse_core::cancel::CancelToken;
 use hse_core::config::RecognitionConfig;
 use hse_core::contract::{CellText, GridEntry, GridSet, RecognitionResult, RecognizedStrip};
 use hse_core::error::{HseError, Result};
@@ -27,11 +28,37 @@ use image::RgbImage;
 /// 统一识别接口：输入网格图，输出逐格文本。
 pub trait Recognizer {
     fn recognize(&mut self, image_png: &[u8], rows: u32, cols: u32) -> Result<Vec<CellText>>;
+
+    /// 是否支持跨条带批量识别（1×1 RGB 条带图）。
+    /// ONNX 引擎为 true：驱动按 `rec_batch` 成批传入，批量跨条带生效；
+    /// 外部 VLM/API 引擎保持 false（逐张走 PNG 接口）。
+    fn supports_strip_batch(&self) -> bool { false }
+
+    /// 批量识别一批 1×1 条带图（RGB8），返回顺序与输入一致。
+    /// 默认实现逐张编码 PNG 后调用 [`Recognizer::recognize`]。
+    fn recognize_strip_batch(
+        &mut self,
+        images: &[RgbImage],
+        cancel: &CancelToken,
+    ) -> Result<Vec<Vec<CellText>>> {
+        let mut out = Vec::with_capacity(images.len());
+        for img in images {
+            cancel.check()?;
+            let mut png = Vec::new();
+            image::DynamicImage::ImageRgb8(img.clone())
+                .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+                .map_err(|e| HseError::Image(format!("条带 PNG 编码失败: {e}")))?;
+            out.push(self.recognize(&png, 1, 1)?);
+        }
+        Ok(out)
+    }
 }
 
 /// 引擎句柄：持有 sidecar 进程所有权，确保其生命周期覆盖整个 M4 阶段。
 pub struct EngineHandle {
     pub recognizer: Box<dyn Recognizer>,
+    /// 实际执行设备标签（GPU 友好名称 / CPU / 外部服务），供 GUI 状态显示。
+    pub runtime_label: String,
     _sidecar: Option<sidecar::Sidecar>,
 }
 
@@ -41,17 +68,23 @@ pub fn build_recognizer(cfg: &RecognitionConfig, log_dir: Option<&Path>) -> Resu
     match cfg.runtime.as_str() {
         "openai" => Ok(EngineHandle {
             recognizer: Box::new(openai::OpenAiClient::new(cfg, cfg.endpoint.clone())?),
+            runtime_label: "OpenAI 兼容 API".into(),
             _sidecar: None,
         }),
         "llama-server" => {
             let sc = sidecar::Sidecar::start(cfg, log_dir)?;
             let client = openai::OpenAiClient::new(cfg, sc.endpoint())?;
-            Ok(EngineHandle { recognizer: Box::new(client), _sidecar: Some(sc) })
+            Ok(EngineHandle {
+                recognizer: Box::new(client),
+                runtime_label: "llama-server（本地 VLM）".into(),
+                _sidecar: Some(sc),
+            })
         }
         "onnx" => {
             let mut r = onnx::OnnxRecognizer::new(&cfg.onnx)?;
             r.set_review_threshold(cfg.review_confidence_threshold);
-            Ok(EngineHandle { recognizer: Box::new(r), _sidecar: None })
+            let runtime_label = r.device_label();
+            Ok(EngineHandle { recognizer: Box::new(r), runtime_label, _sidecar: None })
         }
         other => Err(HseError::ConfigInvalid(format!("未知 runtime: {other}"))),
     }
@@ -60,15 +93,22 @@ pub fn build_recognizer(cfg: &RecognitionConfig, log_dir: Option<&Path>) -> Resu
 /// M4 主流程：逐网格识别 → Schema 校验 → missing 标记 → 低置信度标记 → results.json。
 /// 单网格失败重试 3 次；仍失败且配置了备用端点则切换（FR-M4-06 / FR-ERR-06），
 /// 无备用时抛出最后一个错误，不静默丢弃。
+///
+/// ONNX 逐条带模式（`supports_strip_batch()==true`）按 `rec_batch` 成批识别，
+/// 批内跨条带合并 rec 调用让「识别批大小」真正生效；每批/每条带检查 `cancel`。
 pub fn recognize_grids(
     grids: &GridSet,
     cfg: &RecognitionConfig,
     wd: &WorkDir,
     recognizer: &mut dyn Recognizer,
+    cancel: &CancelToken,
     progress: impl FnMut(f64),
 ) -> Result<RecognitionResult> {
-    recognize_grids_impl(grids, cfg, wd, recognizer, progress, |grid| {
-        Ok(std::fs::read(wd.root.join(&grid.image))?)
+    recognize_grids_impl(grids, cfg, wd, recognizer, cancel, progress, |grid| {
+        let img = image::open(wd.root.join(&grid.image))
+            .map_err(|e| HseError::Image(format!("网格图读取失败 {}: {e}", grid.grid_id)))?
+            .to_rgb8();
+        Ok(img)
     })
 }
 
@@ -79,16 +119,13 @@ pub fn recognize_grids_with_images(
     cfg: &RecognitionConfig,
     wd: &WorkDir,
     recognizer: &mut dyn Recognizer,
+    cancel: &CancelToken,
     progress: impl FnMut(f64),
 ) -> Result<RecognitionResult> {
-    recognize_grids_impl(grids, cfg, wd, recognizer, progress, |grid| {
-        let img = images.get(&grid.grid_id)
-            .ok_or_else(|| HseError::Image(format!("网格图缺失: {}", grid.grid_id)))?;
-        let mut cursor = std::io::Cursor::new(Vec::new());
-        image::DynamicImage::ImageRgb8(img.clone())
-            .write_to(&mut cursor, image::ImageFormat::Png)
-            .map_err(|e| HseError::Image(format!("网格图编码失败 {}: {e}", grid.grid_id)))?;
-        Ok(cursor.into_inner())
+    recognize_grids_impl(grids, cfg, wd, recognizer, cancel, progress, |grid| {
+        images.get(&grid.grid_id)
+            .cloned()
+            .ok_or_else(|| HseError::Image(format!("网格图缺失: {}", grid.grid_id)))
     })
 }
 
@@ -97,46 +134,92 @@ fn recognize_grids_impl<F>(
     cfg: &RecognitionConfig,
     wd: &WorkDir,
     recognizer: &mut dyn Recognizer,
+    cancel: &CancelToken,
     mut progress: impl FnMut(f64),
-    load_png: F,
+    load_image: F,
 ) -> Result<RecognitionResult>
 where
-    F: Fn(&GridEntry) -> Result<Vec<u8>>,
+    F: Fn(&GridEntry) -> Result<RgbImage>,
 {
     let mut items: Vec<RecognizedStrip> = Vec::new();
     let mut fallback: Option<Box<dyn Recognizer>> = None;
     let total = grids.grids.len().max(1);
+    let batch_mode = recognizer.supports_strip_batch();
+    let chunk_size = if batch_mode { cfg.onnx.rec_batch.max(1) } else { 1 };
+    let mut gi = 0usize;
 
-    for (gi, grid) in grids.grids.iter().enumerate() {
-        let png = load_png(grid)?;
-        let mut last_err: Option<HseError> = None;
-        let mut cells: Option<Vec<CellText>> = None;
-        for attempt in 1..=3u32 {
-            match recognizer.recognize(&png, grid.rows, grid.cols) {
-                Ok(c) => { cells = Some(c); break; }
-                Err(e) => {
-                    tracing::warn!(grid = %grid.grid_id, attempt, error = %e, "网格识别失败");
-                    last_err = Some(e);
+    while gi < grids.grids.len() {
+        cancel.check()?;
+        let end = (gi + chunk_size).min(grids.grids.len());
+        let chunk = &grids.grids[gi..end];
+        let mut done = false;
+
+        // 批量路径：仅对 1×1 逐条带网格生效；成批调用可让 rec 跨条带组 batch
+        if batch_mode && chunk.iter().all(|g| g.rows == 1 && g.cols == 1) {
+            let imgs = chunk.iter().map(|g| load_image(g)).collect::<Result<Vec<_>>>()?;
+            for attempt in 1..=3u32 {
+                cancel.check()?;
+                match recognizer.recognize_strip_batch(&imgs, cancel) {
+                    Ok(results) => {
+                        for (grid, cells) in chunk.iter().zip(results.iter()) {
+                            items.extend(map_cells(grid, cells, cfg.review_confidence_threshold));
+                        }
+                        done = true;
+                        break;
+                    }
+                    Err(e) if matches!(e, HseError::Cancelled) => return Err(e),
+                    Err(e) => {
+                        tracing::warn!(batch = imgs.len(), attempt, error = %e, "条带批量识别失败");
+                    }
                 }
             }
-        }
-        if cells.is_none() {
-            if let Some(ep) = &cfg.fallback_endpoint {
-                if fallback.is_none() {
-                    tracing::warn!(endpoint = %ep, "主模型连续失败 3 次，切换备用端点");
-                    fallback = Some(Box::new(openai::OpenAiClient::new(cfg, ep.clone())?));
-                }
-                if let Some(fb) = fallback.as_mut() {
-                    cells = Some(fb.recognize(&png, grid.rows, grid.cols)?);
-                }
+            if !done {
+                tracing::warn!(batch = imgs.len(), "批量识别连续失败 3 次，本批回退逐条带重试");
             }
         }
-        let cells = match cells {
-            Some(c) => c,
-            None => return Err(last_err.unwrap_or_else(|| HseError::ServiceUnavailable("未知识别错误".into()))),
-        };
-        items.extend(map_cells(grid, &cells, cfg.review_confidence_threshold));
-        progress((gi + 1) as f64 / total as f64);
+
+        if !done {
+            for grid in chunk {
+                cancel.check()?;
+                let img = load_image(grid)?;
+                let mut png = Vec::new();
+                image::DynamicImage::ImageRgb8(img)
+                    .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+                    .map_err(|e| HseError::Image(format!("网格图编码失败 {}: {e}", grid.grid_id)))?;
+                let mut last_err: Option<HseError> = None;
+                let mut cells: Option<Vec<CellText>> = None;
+                for attempt in 1..=3u32 {
+                    cancel.check()?;
+                    match recognizer.recognize(&png, grid.rows, grid.cols) {
+                        Ok(c) => { cells = Some(c); break; }
+                        Err(e) if matches!(e, HseError::Cancelled) => return Err(e),
+                        Err(e) => {
+                            tracing::warn!(grid = %grid.grid_id, attempt, error = %e, "网格识别失败");
+                            last_err = Some(e);
+                        }
+                    }
+                }
+                if cells.is_none() {
+                    if let Some(ep) = &cfg.fallback_endpoint {
+                        if fallback.is_none() {
+                            tracing::warn!(endpoint = %ep, "主模型连续失败 3 次，切换备用端点");
+                            fallback = Some(Box::new(openai::OpenAiClient::new(cfg, ep.clone())?));
+                        }
+                        if let Some(fb) = fallback.as_mut() {
+                            cells = Some(fb.recognize(&png, grid.rows, grid.cols)?);
+                        }
+                    }
+                }
+                let cells = match cells {
+                    Some(c) => c,
+                    None => return Err(last_err.unwrap_or_else(|| HseError::ServiceUnavailable("未知识别错误".into()))),
+                };
+                items.extend(map_cells(grid, &cells, cfg.review_confidence_threshold));
+            }
+        }
+
+        gi = end;
+        progress(gi as f64 / total as f64);
     }
 
     let result = RecognitionResult { items };

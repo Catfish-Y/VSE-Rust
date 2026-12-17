@@ -9,6 +9,7 @@
 
 use std::path::Path;
 
+use hse_core::cancel::CancelToken;
 use hse_core::config::{DecodeConfig, DetectionConfig, Roi};
 use hse_core::contract::{FrameRecord, VideoMeta};
 use hse_core::error::{HseError, Result};
@@ -56,23 +57,26 @@ pub fn detect_native(
     wd: &WorkDir,
     progress: impl FnMut(f64),
 ) -> Result<DetectionOutput> {
-    detect_native_stream(video, meta, roi, cfg, decode, wd, true, |_, _, _| Ok(()), progress)
+    let cancel = CancelToken::new();
+    detect_native_stream(video, meta, roi, cfg, decode, &cancel, wd, true, |_, _, _| Ok(()), progress)
 }
 
 /// 流式检测：每帧有字幕时把（记录, 彩色原帧, 前景掩码）交给回调；
 /// `save_pngs` 为 true 时同时落盘 PNG（调试模式），false 时零图像落盘（内存模式）。
-/// `decode` 覆盖本阶段两次 FrameReader 全部解码（CPU / D3D11VA）。
+/// `decode` 覆盖本阶段两次 FrameReader 全部解码（CPU / GPU：D3D12VA 默认，D3D11VA 回退）。
 pub fn detect_native_stream(
     video: &Path,
     meta: &VideoMeta,
     roi: Roi,
     cfg: &DetectionConfig,
     decode: &DecodeConfig,
+    cancel: &CancelToken,
     wd: &WorkDir,
     save_pngs: bool,
     mut on_frame: impl FnMut(&FrameRecord, RgbImage, GrayImage) -> Result<()>,
     mut progress: impl FnMut(f64),
 ) -> Result<DetectionOutput> {
+    cancel.check()?;
     // pub API 自守：先 clamp 到帧内，再色度对齐（只缩不涨，不会越界）。
     let roi = roi.clamp_to(meta.width, meta.height)
         .and_then(|r| r.align_chroma())
@@ -94,6 +98,7 @@ pub fn detect_native_stream(
     })?;
     let mut samples: Vec<GrayImage> = Vec::new();
     while let Some(f) = bg_reader.next_frame()? {
+        cancel.check()?;
         samples.push(f.img);
         if samples.len() >= BG_SAMPLES as usize { break; }
     }
@@ -132,6 +137,7 @@ pub fn detect_native_stream(
     let mut row_hist = vec![0usize; rh as usize];
     let mut edge_by_row = vec![0usize; rh as usize];
     while let Some(f) = reader.next_rgb_frame_recycle(prev_img.take())? {
+        cancel.check()?;
         // 彩色原帧 → 灰度视图（BT.601 limited，与 ffmpeg format=gray ±1 级一致）
         hse_video::rgb_to_gray_into(&f.img, &mut gray_view);
 

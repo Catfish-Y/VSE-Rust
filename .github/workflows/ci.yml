@@ -24,7 +24,7 @@ jobs:
     outputs:
       filled: ${{ steps.probe.outputs.filled }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - id: probe
         shell: pwsh
         run: |
@@ -51,7 +51,7 @@ jobs:
     name: Lint & Test (windows-x64)
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -63,7 +63,7 @@ jobs:
 
       # Tauri 后端在 workspace 内，check 需要前端 dist 与图标存在
       - name: Setup Node
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: 22
 
@@ -127,7 +127,7 @@ jobs:
 
       - name: Upload test output (失败诊断)
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: test-output
           path: test-output.txt
@@ -193,7 +193,7 @@ jobs:
       needs.check.result == 'success' &&
       (needs.ffmpeg-bootstrap.result == 'success' || needs.ffmpeg-bootstrap.result == 'skipped')
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # 清单保障：push 场景由 ffmpeg-bootstrap job 完成引导（已并行跑完），
       # 这里只需把分支上的最新 psd1 同步到工作区（本 job 的 checkout 是触发
@@ -244,42 +244,15 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Setup Node (tauri context)
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: 22
 
-      - name: Build frontend (for tauri context)
+      # 只安装前端依赖。前端产物与 Rust 编译都交给后面的 tauri build 一次完成：
+      # tauri 的 beforeBuildCommand 会执行 `npm run build`（无需在这里重复 vite build）。
+      - name: Install frontend dependencies (tauri context)
         working-directory: app
-        run: |
-          npm install
-          npm run build
-
-      # 桌面端也在这里编译：便携包必须含 hse-desktop.exe，且与安装器内嵌的是同一份字节。
-      #
-      # 让后面的 tauri build 真正复用这次编译，三个条件缺一不可（已从 tauri-cli
-      # crates/tauri-cli/src/interface/rust{,/desktop}.rs 核实）：
-      #   1. --target 一致：tauri 会把自己的 --target 透传给 cargo；
-      #   2. feature 一致：tauri build 强制追加 `tauri/custom-protocol`
-      #      （生产模式用它内嵌前端资源，不开就会去连 devUrl）。feature 集不同
-      #      会让 cargo 重编 tauri 及其全部依赖，等于白编一遍；
-      #   3. profile 一致（都是 --release）。
-      # hse-desktop 的 tauri context 依赖上一步生成的 app/dist 与图标。
-      # --bins：只编三个可执行文件，跳过 hse-desktop 的 staticlib/cdylib
-      # （移动端才需要，桌面端白编三份大库）；与 tauri 自己传的 --bins 一致。
-      #
-      # `--features tauri/custom-protocol` 配多个 -p 是合法的（已核实 cargo 源码
-      # src/workspace/workspace.rs）：根 Cargo.toml 是 resolver="2"，走
-      # allows_new_cli_feature_behavior → members_with_features_new，
-      # collect_matching_features 对 `pkg/feat` 只要求「任一选中包」声明了该依赖
-      # （hse-desktop 依赖 tauri），命中即记入 found_features；只有所有选中包都
-      # 不匹配时才报 "none of the selected packages contains these features"。
-      # 注意：若把根 resolver 降回 "1"，会退回 old 行为（--features 只认当前目录
-      # 的包），这条命令就会失败。
-      - name: Build release binaries (CLI + server + desktop, 全 workspace 只编这一次)
-        run: >-
-          cargo build --release --target x86_64-pc-windows-msvc --bins
-          --features tauri/custom-protocol
-          -p hse-cli -p hse-api -p hse-desktop
+        run: npm install
 
       # v0.3.0 起改用本仓库自建的精简 LGPL FFmpeg（约 20~30MB，原 BtbN 全量包 265MB）。
       # 清单与校验值集中在 scripts/ffmpeg-asset.psd1；构建见 ffmpeg.yml。
@@ -322,18 +295,28 @@ jobs:
             }
           }
 
-      # 安装器与便携包共用上面这一次 cargo 编译结果：
-      # target / feature / profile 三者已在上一步对齐，cargo 判定产物最新即跳过编译，
-      # 这里只做 NSIS 打包（内嵌 dist/ffmpeg、dist/ort、dist/dml、dist/models）。
+      # 三个可执行文件（hse / hse-server / hse-desktop）都在这一次 tauri build 内编译，
+      # 再由同一次调用完成 NSIS 打包（内嵌 dist/ffmpeg、dist/ort、dist/dml、dist/models）。
       #
-      # `--` 之后的参数原样透传给 cargo（tauri-cli build.rs: options.args）。
-      # tauri 自身会追加 --bins，这里再加 -p 限定包，避免连带编 hse/hse-server。
-      # 上一步已编好同一个 bin（同 target/feature/profile），cargo 直接判定最新。
-      - name: Build desktop installer (NSIS, 复用已编译的 hse-desktop)
+      # 为什么不再「先 cargo build 再让 tauri build 复用」：实测 tauri build 会把进程
+      # 工作目录切到 app/src-tauri，并以单包选择 `-p hse-desktop` 重新调用 cargo
+      # （`cargo build --bins -p hse-desktop --features tauri/custom-protocol --release
+      # --target x86_64-pc-windows-msvc`）。即使 target/feature/profile 与之前一致，
+      # cargo 仍会把全部本地 workspace crate 重编一轮（CI 日志实测 3m24s 白耗；
+      # 第三方 crate 命中缓存未重编）。因此改为只调用一次 tauri build，把 CLI/server
+      # 一并交给它编译：`--` 之后的参数原样透传给 cargo（tauri-cli build.rs:
+      # options.args），tauri 自身会追加 --bins / --features tauri/custom-protocol /
+      # --release / --target。`--features tauri/custom-protocol` 配多个 -p 合法：
+      # 根 Cargo.toml 为 resolver="2"，`pkg/feat` 只要求任一选中包声明了该依赖。
+      #
+      # tauri 打包前会就地 patching hse-desktop.exe（写入 bundle 类型信息），
+      # 之后的便携包直接取同一份产物，安装器内嵌与便携包字节完全一致。
+      - name: Build desktop installer + CLI/server (NSIS, 单次编译)
         working-directory: app
         run: >-
           npx tauri build --target x86_64-pc-windows-msvc
-          --config src-tauri/tauri.release.conf.json -- -p hse-desktop
+          --config src-tauri/tauri.release.conf.json
+          -- -p hse-cli -p hse-api -p hse-desktop
 
       # 便携包里的 hse-desktop.exe 直接取 Tauri 打包用的那一份，
       # 保证「安装器内嵌」与「便携包」字节完全一致（Release 复用产物时的硬要求）。
@@ -403,7 +386,7 @@ jobs:
       # retention 14 天：Release 复用同一 commit 的产物（见 release.yml reuse job）。
       # v0.3.0 起产物即"发布候选"，必须与发布包同源，避免二次构建产生字节差异。
       - name: Upload portable zip (Release 复用)
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: hse-windows-x64
           path: dist/hse-windows-x64.zip
@@ -411,7 +394,7 @@ jobs:
           if-no-files-found: error
 
       - name: Upload installer (Release 复用)
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: hse-desktop-windows-x64
           path: dist/hse-desktop-windows-x64-setup.exe

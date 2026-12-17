@@ -2,11 +2,16 @@
   import { invoke } from "@tauri-apps/api/core";
   import { SETTING_DEFS, GROUPS, defaultSettings, saveSettings } from "./settings.js";
 
-  let { open = $bindable(false), settings = $bindable({}) } = $props();
+  let { open = $bindable(false), settings = $bindable({}), onCacheCleared = null } = $props();
 
   let activeGroup = $state("hardware");
   let backendDefaults = $state(null);
   let savedTip = $state(false);
+  // 清除应用缓存（历史任务存储）：二次确认 + 执行状态
+  let clearing = $state(false);
+  let confirmClear = $state(false);
+  let cacheMsg = $state("");
+  let cacheErr = $state("");
   // 显卡列表：null=未加载，[]=枚举失败或无可用显卡
   let gpus = $state(null);
   let gpuErr = $state("");
@@ -86,6 +91,24 @@
 
   function close() { open = false; }
 
+  // 清除应用缓存：删除 app_data_dir/tasks 下全部历史任务目录（后端拒绝运行中的任务）
+  async function doClearCache() {
+    confirmClear = false;
+    clearing = true;
+    cacheMsg = "";
+    cacheErr = "";
+    try {
+      const res = await invoke("clear_cache");
+      const n = res?.removedTasks ?? res?.removed_tasks ?? 0;
+      cacheMsg = `已清除 ${n} 个历史任务`;
+      onCacheCleared?.(n);
+    } catch (e) {
+      cacheErr = String(e);
+    } finally {
+      clearing = false;
+    }
+  }
+
   let modifiedCount = $derived(SETTING_DEFS.filter(isModified).length);
 </script>
 
@@ -115,12 +138,36 @@
               {#if n > 0}<span class="badge">{n}</span>{/if}
             </button>
           {/each}
+          <button
+            class="group-btn" class:active={activeGroup === "__cache"}
+            onclick={() => { activeGroup = "__cache"; cacheMsg = ""; cacheErr = ""; }}
+          >
+            缓存与维护
+          </button>
           <div class="groups-foot muted">
             共 {modifiedCount} 项已修改<br/>改动即时保存，下次提取生效
           </div>
         </nav>
 
         <div class="fields">
+          {#if activeGroup === "__cache"}
+            <div class="field">
+              <div class="field-head">
+                <label for="hse-clear-cache">清除应用缓存</label>
+              </div>
+              <p class="help muted">
+                清除所有历史任务存储（任务目录、配置快照、中间图像、调试日志与输出字幕）。
+                此操作不可恢复；设置项不受影响。有任务正在运行时需先终止任务。
+              </p>
+              <div class="cache-row">
+                <button id="hse-clear-cache" class="danger" disabled={clearing} onclick={() => (confirmClear = true)}>
+                  {clearing ? "正在清除…" : "清除应用缓存"}
+                </button>
+                {#if cacheMsg}<span class="ok cache-msg">{cacheMsg}</span>{/if}
+              </div>
+              {#if cacheErr}<p class="help warn">{cacheErr}</p>{/if}
+            </div>
+          {:else}
           {#each SETTING_DEFS.filter((d) => d.group === activeGroup) as d (d.key)}
             <div class="field">
               <div class="field-head">
@@ -152,7 +199,7 @@
                   </select>
                   {#if hwGpus.length === 0}
                     <p class="help warn">
-                      未检测到可用于 D3D11VA 的显卡{gpuErr ? `（${gpuErr}）` : ""}，仅可使用 CPU 解码。
+                      未检测到可用于 GPU 硬件解码（D3D12VA/D3D11VA）的显卡{gpuErr ? `（${gpuErr}）` : ""}，仅可使用 CPU 解码。
                     </p>
                   {/if}
                   {#if decodeMissing}
@@ -210,10 +257,25 @@
               <p class="help muted">{d.help}</p>
             </div>
           {/each}
+          {/if}
         </div>
       </div>
     </div>
   </div>
+  {#if confirmClear}
+    <!-- svelte-ignore a11y_no_static_element_interactions -->
+    <div class="confirm-backdrop" role="presentation" onclick={() => (confirmClear = false)} onkeydown={(e) => e.key === "Escape" && (confirmClear = false)}>
+      <!-- svelte-ignore a11y_no_static_element_interactions -->
+      <div class="confirm-card" role="dialog" aria-modal="true" tabindex="-1" aria-label="清除应用缓存确认" onclick={(e) => e.stopPropagation()} onkeydown={(e) => e.stopPropagation()}>
+        <h3>确认清除应用缓存？</h3>
+        <p class="muted">将删除所有历史任务存储（含输出字幕、中间产物与日志），此操作不可恢复。</p>
+        <div class="confirm-actions">
+          <button class="secondary" onclick={() => (confirmClear = false)}>取消</button>
+          <button class="danger" onclick={doClearCache}>确认清除</button>
+        </div>
+      </div>
+    </div>
+  {/if}
 {/if}
 
 <style>
@@ -263,4 +325,21 @@
   .bool-row input { width: auto; }
   .help { font-size: 12px; margin-top: 6px; line-height: 1.55; }
   .gpu-hint { font-size: 12px; margin-top: 8px; }
+  .cache-row { display: flex; align-items: center; gap: 10px; margin-top: 10px; }
+  .cache-row button { padding: 7px 14px; font-size: 13px; }
+  .cache-msg { font-size: 12px; }
+  button.danger { background: #dc2626; }
+  button.danger:hover { background: #ef4444; }
+  .confirm-backdrop {
+    position: fixed; inset: 0; z-index: 70; background: rgba(0, 0, 0, 0.6);
+    display: flex; align-items: center; justify-content: center;
+  }
+  .confirm-card {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
+    width: min(420px, 92vw); padding: 18px 20px; box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+  }
+  .confirm-card h3 { font-size: 15px; font-weight: 600; margin-bottom: 8px; }
+  .confirm-card p { font-size: 13px; line-height: 1.6; }
+  .confirm-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
+  .confirm-actions button { padding: 8px 16px; }
 </style>

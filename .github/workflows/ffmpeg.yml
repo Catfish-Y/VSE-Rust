@@ -69,7 +69,7 @@ jobs:
       tag: ${{ steps.meta.outputs.tag }}
       archive: ${{ steps.meta.outputs.archive }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install build deps
         run: |
@@ -96,7 +96,7 @@ jobs:
       # 源码与工具链下载量大（llvm-mingw 84MB + FFmpeg 12MB），缓存可省数分钟。
       # key 绑定 versions 脚本内容：任一版本/SHA 变更即自动失效。
       - name: Cache downloads & toolchain
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             build/ffmpeg-cross/downloads
@@ -133,7 +133,7 @@ jobs:
           sha256sum "${{ steps.meta.outputs.archive }}" | tee "${{ steps.meta.outputs.archive }}.sha256"
           ls -l "${{ steps.meta.outputs.archive }}"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ffmpeg-lean-cross
           path: |
@@ -149,9 +149,9 @@ jobs:
     outputs:
       filled: ${{ steps.manifest.outputs.filled }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: ffmpeg-lean-cross
           path: dl
@@ -237,7 +237,7 @@ jobs:
           }
 
       - name: Upload verified archive
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ffmpeg-lean-verified
           path: |
@@ -261,11 +261,11 @@ jobs:
       ((inputs.backfill_ref || github.ref_name) == 'main' ||
        (inputs.backfill_ref || github.ref_name) == 'master')
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.backfill_ref || github.ref_name }}
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: ffmpeg-lean-verified
           path: dl
@@ -300,15 +300,15 @@ jobs:
        (github.event_name == 'workflow_call' && inputs.bootstrap) ||
        (github.event_name == 'workflow_dispatch' && inputs.publish))
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: ffmpeg-lean-verified
           path: dist
 
       - name: Publish
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ needs.cross.outputs.tag }}
           name: ${{ needs.cross.outputs.tag }}
@@ -321,7 +321,7 @@ jobs:
             - 构建配方：`scripts/build-ffmpeg.sh` + `scripts/ffmpeg-versions.sh`
             - 已在 Windows runner 上通过功能冒烟（`scripts/smoke-ffmpeg.ps1`）：
               ffprobe JSON 元数据、seek 单帧、fps+crop+scale 顺序帧流（字节数精确匹配）、
-              mov_text/subrip → SRT 导出（含中文与时间戳往返）、D3D11VA 编译检查、许可与体积门禁。
+              mov_text/subrip → SRT 导出（含中文与时间戳往返）、D3D12VA/D3D11VA 编译检查、许可与体积门禁。
             - 许可：LGPL-2.1-or-later；静态链接 dav1d(BSD-2)、zlib(zlib License)、bzip2(BSD-like)。
               归档内 `licenses/` 附全部许可原文，`BUILD-INFO.txt` 附源码 URL、SHA256 与完整 configure 行。
 

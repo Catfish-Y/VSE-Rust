@@ -19,6 +19,7 @@
 
 use std::path::{Path, PathBuf};
 
+use hse_core::cancel::CancelToken;
 use hse_core::config::OnnxConfig;
 use hse_core::contract::CellText;
 use hse_core::error::{HseError, Result};
@@ -482,8 +483,8 @@ fn resolve_threads(n: usize) -> usize {
 
 /// 创建推理会话。GPU（DirectML）优先（device=auto/gpu 且构建启用 directml），
 /// 失败回退 CPU；device=cpu 或 feature 未启用时直接 CPU。
-/// 返回 (会话, 实际是否走 GPU)。
-fn create_session(model_path: &Path, cfg: &OnnxConfig) -> Result<(Session, bool)> {
+/// 返回 (会话, 实际是否走 GPU, 实际 GPU 友好名称；CPU 时 None)。
+fn create_session(model_path: &Path, cfg: &OnnxConfig) -> Result<(Session, bool, Option<String>)> {
     let threads = resolve_threads(cfg.intra_threads);
     let builder = || -> std::result::Result<ort::session::builder::SessionBuilder, ort::Error> {
         let b = Session::builder()?
@@ -508,12 +509,15 @@ fn create_session(model_path: &Path, cfg: &OnnxConfig) -> Result<(Session, bool)
         match builder().and_then(|b| b.with_execution_providers([dml])) {
             Ok(b) => match b.commit_from_file(model_path) {
                 Ok(s) => {
+                    let label = device_name
+                        .clone()
+                        .unwrap_or_else(|| format!("GPU#{device_id}"));
                     tracing::info!(
                         gpu_id = device_id,
-                        gpu = device_name.as_deref().unwrap_or("未知适配器"),
+                        gpu = %label,
                         "DirectML GPU 会话已建立"
                     );
-                    return Ok((s, true));
+                    return Ok((s, true, Some(label)));
                 }
                 Err(e) => tracing::warn!(error = %e, gpu_id = device_id, "DML 会话创建失败，回退 CPU"),
             },
@@ -534,7 +538,7 @@ fn create_session(model_path: &Path, cfg: &OnnxConfig) -> Result<(Session, bool)
             "ONNX 会话创建失败 {}: {e}（请确认 onnxruntime.dll 与 exe 同目录，或设置 HSE_ORT_DYLIB_PATH）",
             model_path.display()
         )))?;
-    Ok((s, false))
+    Ok((s, false, None))
 }
 
 /// PP-OCRv6 ONNX 识别器：det + rec 双会话常驻。
@@ -553,6 +557,8 @@ pub struct OnnxRecognizer {
     review_threshold: f64,
     /// 实际执行设备（日志/诊断用）
     pub using_gpu: bool,
+    /// 实际 GPU 友好名称（与设置界面显卡名称一致；CPU 时为 None）
+    device_name: Option<String>,
 }
 
 impl OnnxRecognizer {
@@ -594,24 +600,42 @@ impl OnnxRecognizer {
         // 用户覆盖 det 阈值（GUI 高级设置）
         if let Some(t) = cfg.det_thresh { det_params.thresh = t; }
         if let Some(t) = cfg.det_box_thresh { det_params.box_thresh = t; }
-        let (det, det_gpu) = create_session(&det_path, cfg)?;
-        let (rec, rec_gpu) = create_session(&rec_path, cfg)?;
+        let (det, det_gpu, det_name) = create_session(&det_path, cfg)?;
+        let (rec, rec_gpu, rec_name) = create_session(&rec_path, cfg)?;
         let using_gpu = det_gpu && rec_gpu;
+        // det/rec 均走 GPU 才算真正启用；名称用于 GUI 状态显示（与设置界面取值一致）
+        let device_name = if using_gpu {
+            rec_name.or(det_name).or_else(|| Some("DirectML GPU".into()))
+        } else {
+            None
+        };
 
         // 字典长度与 rec 输出类别数一致性校验在首次推理时进行
         //（recognize_crops 内比对输出末维；动态 shape 下会话期无法预知）
 
         tracing::info!(
             det = %cfg.det_tier, rec = %cfg.rec_tier,
-            chars = char_list.len(), device = if using_gpu { "DirectML GPU" } else { "CPU" },
+            chars = char_list.len(),
+            device = if using_gpu { device_name.as_deref().unwrap_or("DirectML GPU") } else { "CPU" },
             "ONNX PP-OCRv6 引擎就绪"
         );
         Ok(Self {
             det, rec, char_list, rec_batch: cfg.rec_batch.max(1), det_params,
             det_short_side: cfg.det_short_side, det_max_pixels: cfg.det_max_pixels.max(10_000) as usize,
             retry_low_conf: cfg.retry_low_confidence, review_threshold: 0.7,
-            using_gpu,
+            using_gpu, device_name,
         })
+    }
+
+    /// 实际执行设备标签：`DirectML@<GPU 友好名称>`（与设置界面一致）或 `CPU`。
+    /// det/rec 均成功注册 DML EP 才算 using_gpu，故此处反映会话建立后的真实设备；
+    /// 若 DML 会话创建失败则 create_session 已回退 CPU，这里显示 CPU。
+    pub fn device_label(&self) -> String {
+        if self.using_gpu {
+            format!("DirectML@{}", self.device_name.as_deref().unwrap_or("GPU"))
+        } else {
+            "CPU".into()
+        }
     }
 
     /// 由流水线注入低置信度判定阈值（与 review_confidence_threshold 同源）。
@@ -718,12 +742,9 @@ impl OnnxRecognizer {
         Ok(results)
     }
 
-    /// 文本框 → 彩色裁剪 → 批量 rec → 拼接文本 + 平均置信度。
-    fn rec_boxes(&mut self, rgb: &[u8], w: usize, h: usize, boxes: &[([geom::Pt; 4], f64)]) -> Result<(String, f64)> {
-        if boxes.is_empty() {
-            return Ok((String::new(), 0.0));
-        }
-        let mut crops = Vec::new();
+    /// 文本框 → 彩色裁剪图列表（退化框用中性灰 1x1 占位，保持索引对齐）。
+    fn make_crops(rgb: &[u8], w: usize, h: usize, boxes: &[([geom::Pt; 4], f64)]) -> Vec<(Vec<u8>, usize, usize)> {
+        let mut crops = Vec::with_capacity(boxes.len());
         for (quad, _) in boxes {
             match geom::crop_rotate_rgb(rgb, w, h, quad) {
                 Some(c) => crops.push(c),
@@ -731,7 +752,11 @@ impl OnnxRecognizer {
                 None => crops.push((vec![128u8; 3], 1, 1)),
             }
         }
-        let texts = self.recognize_crops(&crops)?;
+        crops
+    }
+
+    /// 拼接一条条带内各文本框的 rec 结果并取平均置信度（与旧 rec_boxes 完全同语义）。
+    fn join_rec_texts(texts: Vec<(String, f64)>) -> (String, f64) {
         let mut joined = String::new();
         let mut conf_sum = 0.0;
         let mut conf_n = 0usize;
@@ -743,29 +768,42 @@ impl OnnxRecognizer {
             conf_n += 1;
         }
         let conf = if conf_n > 0 { conf_sum / conf_n as f64 } else { 0.0 };
-        Ok((joined, conf))
+        (joined, conf)
     }
 
-    /// 单张**彩色**条带 → 拼接文本 + 平均置信度。
-    /// 低置信度时用更宽松 det 阈值 + 更大输入重试一次，取置信度更高结果。
-    fn recognize_rgb(&mut self, rgb: &[u8], w: usize, h: usize) -> Result<(String, f64)> {
-        let plan = self.det_plan(w, h);
-        let params = self.det_params;
-        let boxes = self.detect_with(rgb, w, h, &params, plan)?;
-        let (text, conf) = self.rec_boxes(rgb, w, h, &boxes)?;
+    /// 文本框 → 彩色裁剪 → 批量 rec → 拼接文本 + 平均置信度。
+    fn rec_boxes(&mut self, rgb: &[u8], w: usize, h: usize, boxes: &[([geom::Pt; 4], f64)]) -> Result<(String, f64)> {
+        if boxes.is_empty() {
+            return Ok((String::new(), 0.0));
+        }
+        let crops = Self::make_crops(rgb, w, h, boxes);
+        let texts = self.recognize_crops(&crops)?;
+        Ok(Self::join_rec_texts(texts))
+    }
 
-        let need_retry = self.retry_low_conf
-            && (boxes.is_empty() || conf < self.review_threshold);
+    /// 低置信度重试：阈值放宽（thresh×0.6 / box_thresh×0.75），短边放大 1.5 倍；
+    /// 取置信度更高结果。与批量路径共用，保持单张/批量行为一致。
+    fn maybe_retry(
+        &mut self,
+        rgb: &[u8],
+        w: usize,
+        h: usize,
+        params: &DetParams,
+        plan: DetResizePlan,
+        boxes_empty: bool,
+        text: String,
+        conf: f64,
+    ) -> Result<(String, f64)> {
+        let need_retry = self.retry_low_conf && (boxes_empty || conf < self.review_threshold);
         if !need_retry {
             return Ok((text, conf));
         }
-        // 重试：阈值放宽（thresh×0.6 / box_thresh×0.75），短边放大 1.5 倍
-        let mut p2 = params;
+        let mut p2 = *params;
         p2.thresh = (params.thresh * 0.6).max(0.05);
         p2.box_thresh = (params.box_thresh * 0.75).max(0.1);
         let short2 = if self.det_short_side > 0 { (self.det_short_side as f64 * 1.5) as u32 } else { 0 };
         let plan2 = self.det_plan_with_short(w, h, short2);
-        if plan2 == plan && p2 == params {
+        if plan2 == plan && p2 == *params {
             return Ok((text, conf));
         }
         let boxes2 = self.detect_with(rgb, w, h, &p2, plan2)?;
@@ -776,6 +814,77 @@ impl OnnxRecognizer {
         } else {
             Ok((text, conf))
         }
+    }
+
+    /// 单张**彩色**条带 → 拼接文本 + 平均置信度（逐张回退路径/兼容入口）。
+    fn recognize_rgb(&mut self, rgb: &[u8], w: usize, h: usize) -> Result<(String, f64)> {
+        let plan = self.det_plan(w, h);
+        let params = self.det_params;
+        let boxes = self.detect_with(rgb, w, h, &params, plan)?;
+        let (text, conf) = self.rec_boxes(rgb, w, h, &boxes)?;
+        self.maybe_retry(rgb, w, h, &params, plan, boxes.is_empty(), text, conf)
+    }
+
+    /// 跨条带批量识别核心：先对整批条带逐张 det/裁剪，再把**所有条带的文本框**
+    /// 合并后按 `rec_batch` 统一分块送入 rec 模型（批内跨条带边界），
+    /// 最后逐条带拼接文本并做低置信度重试。取消信号在每个条带与每个 rec 批间检查。
+    fn recognize_strip_batch_onnx(
+        &mut self,
+        images: &[image::RgbImage],
+        cancel: &CancelToken,
+    ) -> Result<Vec<Vec<CellText>>> {
+        struct Pending {
+            boxes: Vec<([geom::Pt; 4], f64)>,
+            start: usize,
+            end: usize,
+            w: usize,
+            h: usize,
+            plan: DetResizePlan,
+            params: DetParams,
+        }
+        // 1) 逐条带 det + 裁剪，裁剪图按条带顺序拼接为一条连续列表
+        let mut states: Vec<Option<Pending>> = Vec::with_capacity(images.len());
+        let mut all_crops: Vec<(Vec<u8>, usize, usize)> = Vec::new();
+        for img in images {
+            cancel.check()?;
+            let (w, h) = (img.width() as usize, img.height() as usize);
+            if w == 0 || h == 0 {
+                states.push(None);
+                continue;
+            }
+            let plan = self.det_plan(w, h);
+            let params = self.det_params;
+            let boxes = self.detect_with(img.as_raw(), w, h, &params, plan)?;
+            let start = all_crops.len();
+            if !boxes.is_empty() {
+                all_crops.extend(Self::make_crops(img.as_raw(), w, h, &boxes));
+            }
+            let end = all_crops.len();
+            states.push(Some(Pending { boxes, start, end, w, h, plan, params }));
+        }
+        // 2) 全部条带的文本框一起按 rec_batch 分块推理（真正的识别批大小）
+        let mut rec_texts: Vec<(String, f64)> = Vec::with_capacity(all_crops.len());
+        for chunk in all_crops.chunks(self.rec_batch) {
+            cancel.check()?;
+            rec_texts.extend(self.recognize_crops(chunk)?);
+        }
+        // 3) 逐条带回填 + 低置信度重试
+        let mut out: Vec<Vec<CellText>> = Vec::with_capacity(images.len());
+        for (idx, st) in states.into_iter().enumerate() {
+            cancel.check()?;
+            let Some(st) = st else {
+                out.push(vec![CellText { row: 1, col: 1, text: String::new(), confidence: None }]);
+                continue;
+            };
+            let texts: Vec<(String, f64)> = rec_texts[st.start..st.end].to_vec();
+            let (text, conf) = Self::join_rec_texts(texts);
+            let (text, conf) = self.maybe_retry(
+                images[idx].as_raw(), st.w, st.h, &st.params, st.plan, st.boxes.is_empty(), text, conf,
+            )?;
+            let confidence = if text.is_empty() { None } else { Some(conf.clamp(0.0, 1.0)) };
+            out.push(vec![CellText { row: 1, col: 1, text, confidence }]);
+        }
+        Ok(out)
     }
 }
 
@@ -801,6 +910,16 @@ impl Recognizer for OnnxRecognizer {
         // 同一表达式里再借用判空会触发 E0382（borrow of moved value）。
         let confidence = if text.is_empty() { None } else { Some(conf.clamp(0.0, 1.0)) };
         Ok(vec![CellText { row: 1, col: 1, text, confidence }])
+    }
+
+    fn supports_strip_batch(&self) -> bool { true }
+
+    fn recognize_strip_batch(
+        &mut self,
+        images: &[image::RgbImage],
+        cancel: &CancelToken,
+    ) -> Result<Vec<Vec<CellText>>> {
+        self.recognize_strip_batch_onnx(images, cancel)
     }
 }
 

@@ -7,11 +7,12 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Stdio};
 
+use hse_core::cancel::CancelToken;
 use hse_core::config::DecodeConfig;
 use hse_core::error::{HseError, Result};
 use image::{GrayImage, RgbImage};
 
-use crate::accel::{append_hwaccel_args, resolve_decode_plan, DecodePlan};
+use crate::accel::{append_hwaccel_args, resolve_decode_plan, DecodePlan, HwApi, D3D12_COLOR_RESET};
 use crate::{ffmpeg_bin, tail_chars, tool_missing};
 
 /// 一帧彩色原帧 + 时间戳（M1 Pass 2，供去重与 OCR）。
@@ -83,7 +84,7 @@ pub struct FrameReader {
     expected_frames: Option<u64>,
     start_t: f64,
     finished: bool,
-    /// 当前流是否走 D3D11VA 硬解（仅用于错误提示）
+    /// 当前流是否走 GPU 硬解（仅用于错误提示）
     hw_decode: bool,
     stderr_buf: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
 }
@@ -105,7 +106,7 @@ pub struct FrameReaderSpec<'a> {
     /// true = 输出 rgb24 彩色原帧（M1 Pass 2，供 OCR/去重）；
     /// false = 输出 gray（M1 Pass 1 背景建模，只需灰度，省 2/3 管道带宽）。
     pub color: bool,
-    /// 解码方式（CPU / GPU D3D11VA），覆盖本顺序帧流的全部解码。
+    /// 解码方式（CPU / GPU：默认 D3D12VA，失败回退 D3D11VA），覆盖本顺序帧流的全部解码。
     /// 仅顺序帧流（M1）生效；seek 抽帧（M0/预览）固定 CPU，见 `seek_raw`。
     pub decode: DecodeConfig,
 }
@@ -120,23 +121,34 @@ fn fmt_of(color: bool) -> &'static str {
 /// `frame_timestamp` 正是这一网格，二者必须同源；GPU 路径中 fps 作用于 d3d11
 /// 帧（只丢帧/改时间戳，不触发回读）。
 ///
-/// GPU 路径（需 FFmpeg hse5+：hwdownload + scale_d3d11 裁剪补丁）：
-/// `fps,[scale_d3d11=...crop_ROI],hwdownload,format=sw,[scale],format=out`
-/// ——GPU 上完成降采样与 ROI 裁剪，只回读 ROI 小帧到 CPU；无 ROI 时直接回读采样帧。
+/// GPU 路径（默认 D3D12VA，需 FFmpeg hse6+；失败回退 D3D11VA，需 hse5+）：
+/// - D3D12：`fps,[scale_d3d12=...crop_ROI],hwdownload,format=sw,setparams=...,[scale],format=out`
+/// - D3D11：`fps,[scale_d3d11=...crop_ROI],hwdownload,format=sw,[scale],format=out`
+/// 两者都在 GPU 上完成降采样与 ROI 裁剪，只回读 ROI 小帧到 CPU；无 ROI 时直接回读采样帧。
+/// D3D12 在 hwdownload 后用 setparams 复位色彩元数据（scale_d3d12 会打 bt709/tv 标记，
+/// 否则后续 swscale 会二次转换导致灰度/色彩偏移），保证与 CPU/D3D11 输出同源。
 /// CPU 路径保持原 `fps,[crop],[scale],format` 不变。
 fn build_video_filters(plan: &DecodePlan, spec: &FrameReaderSpec<'_>, width: u32, height: u32) -> Vec<String> {
     let fmt = fmt_of(spec.color);
     let mut filters: Vec<String> = vec![format!("fps={}", spec.sample_fps)];
     if plan.is_hw() {
         let sw = plan.hw_format.unwrap_or("nv12");
+        let api = plan.hw_api.unwrap_or(HwApi::D3d11va);
         if let Some((x, y, w, h)) = spec.roi {
             // VPP 源矩形裁剪，输出尺寸=ROI 尺寸（1:1 不缩放；out_width 仍由 CPU scale 处理）
+            let scale_filter = match api {
+                HwApi::D3d12va => "scale_d3d12",
+                HwApi::D3d11va => "scale_d3d11",
+            };
             filters.push(format!(
-                "scale_d3d11=width={w}:height={h}:format={sw}:crop_x={x}:crop_y={y}:crop_w={w}:crop_h={h}"
+                "{scale_filter}=width={w}:height={h}:format={sw}:crop_x={x}:crop_y={y}:crop_w={w}:crop_h={h}"
             ));
         }
         filters.push("hwdownload".into());
         filters.push(format!("format={sw}"));
+        if api == HwApi::D3d12va {
+            filters.push(D3D12_COLOR_RESET.into());
+        }
         // out_width>0 时一律显式 scale 到 (width,height)：即便不缩小也写死，
         // 避免 ffmpeg 因 SAR/色度协商产生与 Rust 端名义值不同的输出。
         if spec.out_width > 0 {
@@ -518,7 +530,8 @@ pub fn extract_probe_frames(
     out_dir: &Path,
     decode: &DecodeConfig,
 ) -> Result<Vec<(f64, GrayImage, PathBuf)>> {
-    extract_probe_frames_sized(video, duration, n, out_width, out_dir, None, decode)
+    let cancel = CancelToken::new();
+    extract_probe_frames_sized(video, duration, n, out_width, out_dir, None, decode, &cancel)
 }
 
 /// 同 extract_probe_frames，但可传入已知视频尺寸：整批只探测一次（或零次）。
@@ -530,6 +543,7 @@ pub fn extract_probe_frames_sized(
     out_dir: &Path,
     src_size: Option<(u32, u32)>,
     decode: &DecodeConfig,
+    cancel: &CancelToken,
 ) -> Result<Vec<(f64, GrayImage, PathBuf)>> {
     std::fs::create_dir_all(out_dir)?;
     let src = match src_size {
@@ -539,6 +553,7 @@ pub fn extract_probe_frames_sized(
     let mut frames = Vec::with_capacity(n as usize);
     let last_t = (duration - 0.1).max(0.0);
     for i in 0..n {
+        cancel.check()?;
         let t = if n <= 1 { 0.0 } else { last_t * (i as f64) / ((n - 1) as f64) };
         let img = seek_gray_frame_sized(video, t, out_width, Some(src), decode)?;
         let path = out_dir.join(format!("frame_{i:02}_{t:.2}s.png"));
@@ -556,6 +571,7 @@ pub fn extract_probe_frames_gray(
     out_width: u32,
     src_size: Option<(u32, u32)>,
     decode: &DecodeConfig,
+    cancel: &CancelToken,
 ) -> Result<Vec<GrayImage>> {
     let src = match src_size {
         Some(s) => s,
@@ -564,6 +580,7 @@ pub fn extract_probe_frames_gray(
     let mut frames = Vec::with_capacity(n as usize);
     let last_t = (duration - 0.1).max(0.0);
     for i in 0..n {
+        cancel.check()?;
         let t = if n <= 1 { 0.0 } else { last_t * (i as f64) / ((n - 1) as f64) };
         frames.push(seek_gray_frame_sized(video, t, out_width, Some(src), decode)?);
     }
@@ -634,8 +651,9 @@ mod tests {
         }
     }
 
-    fn gpu_plan(sw: &'static str) -> DecodePlan {
+    fn gpu_plan(api: HwApi, sw: &'static str) -> DecodePlan {
         DecodePlan {
+            hw_api: Some(api),
             hw_adapter: Some(0),
             adapter_name: Some("Intel UHD".into()),
             fallback_reason: None,
@@ -652,13 +670,13 @@ mod tests {
         assert_eq!(f, vec!["fps=5", "crop=200:60:60:170:exact=1", "scale=160:48", "format=rgb24"]);
     }
 
-    /// GPU 路径：fps 作用于 d3d11 帧 → VPP 裁剪 ROI（1:1）→ hwdownload → CPU 转格式；
-    /// 无 ROI 时不做 VPP，只回读采样帧；10bit 用 p010le。
+    /// GPU 路径（D3D11VA 回退）：fps 作用于 d3d11 帧 → VPP 裁剪 ROI（1:1）→
+    /// hwdownload → CPU 转格式；无 ROI 时不做 VPP，只回读采样帧；10bit 用 p010le。
     #[test]
     fn gpu_filter_chain_crops_on_gpu_and_downloads_only_roi() {
         let vid = Path::new("v.mp4");
         let s = mk_spec(vid, false, Some((838, 1924, 2220, 136)), 0);
-        let f = build_video_filters(&gpu_plan("nv12"), &s, 2220, 136);
+        let f = build_video_filters(&gpu_plan(HwApi::D3d11va, "nv12"), &s, 2220, 136);
         assert_eq!(f, vec![
             "fps=5",
             "scale_d3d11=width=2220:height=136:format=nv12:crop_x=838:crop_y=1924:crop_w=2220:crop_h=136",
@@ -667,23 +685,75 @@ mod tests {
             "format=gray",
         ]);
 
-        let f10 = build_video_filters(&gpu_plan("p010le"), &s, 2220, 136);
+        let f10 = build_video_filters(&gpu_plan(HwApi::D3d11va, "p010le"), &s, 2220, 136);
         assert!(f10[1].contains("format=p010le"));
         assert!(f10.iter().any(|x| x == "hwdownload"));
         assert_eq!(f10[3], "format=p010le");
 
         let s2 = mk_spec(vid, true, None, 0);
-        let f2 = build_video_filters(&gpu_plan("p010le"), &s2, 0, 0);
+        let f2 = build_video_filters(&gpu_plan(HwApi::D3d11va, "p010le"), &s2, 0, 0);
         assert_eq!(f2, vec!["fps=5", "hwdownload", "format=p010le", "format=rgb24"]);
 
         // out_width>0：VPP 输出 ROI 原尺寸，CPU scale 排在 hwdownload 之后
         let s3 = mk_spec(vid, true, Some((0, 0, 200, 60)), 160);
-        let f3 = build_video_filters(&gpu_plan("nv12"), &s3, 160, 48);
+        let f3 = build_video_filters(&gpu_plan(HwApi::D3d11va, "nv12"), &s3, 160, 48);
         assert_eq!(f3, vec![
             "fps=5",
             "scale_d3d11=width=200:height=60:format=nv12:crop_x=0:crop_y=0:crop_w=200:crop_h=60",
             "hwdownload",
             "format=nv12",
+            "scale=160:48",
+            "format=rgb24",
+        ]);
+    }
+
+    /// GPU 路径（D3D12VA 默认）：scale_d3d12 裁剪 ROI，hwdownload 后必须用
+    /// setparams 复位色彩元数据，避免 swscale 二次转换；out_width 仍由 CPU scale 处理。
+    #[test]
+    fn d3d12_gpu_filter_chain_resets_color_and_crops_roi() {
+        let vid = Path::new("v.mp4");
+        let s = mk_spec(vid, false, Some((838, 1924, 2220, 136)), 0);
+        let f = build_video_filters(&gpu_plan(HwApi::D3d12va, "nv12"), &s, 2220, 136);
+        assert_eq!(f, vec![
+            "fps=5",
+            "scale_d3d12=width=2220:height=136:format=nv12:crop_x=838:crop_y=1924:crop_w=2220:crop_h=136",
+            "hwdownload",
+            "format=nv12",
+            D3D12_COLOR_RESET,
+            "format=gray",
+        ]);
+
+        let s10 = mk_spec(vid, true, Some((838, 1924, 2220, 136)), 0);
+        let f10 = build_video_filters(&gpu_plan(HwApi::D3d12va, "p010le"), &s10, 2220, 136);
+        assert_eq!(f10, vec![
+            "fps=5",
+            "scale_d3d12=width=2220:height=136:format=p010le:crop_x=838:crop_y=1924:crop_w=2220:crop_h=136",
+            "hwdownload",
+            "format=p010le",
+            D3D12_COLOR_RESET,
+            "format=rgb24",
+        ]);
+
+        // 无 ROI：无 scale 滤镜，仍回读采样帧并复位色彩元数据
+        let s2 = mk_spec(vid, true, None, 0);
+        let f2 = build_video_filters(&gpu_plan(HwApi::D3d12va, "p010le"), &s2, 0, 0);
+        assert_eq!(f2, vec![
+            "fps=5",
+            "hwdownload",
+            "format=p010le",
+            D3D12_COLOR_RESET,
+            "format=rgb24",
+        ]);
+
+        // out_width>0：GPU 输出 ROI 原尺寸，CPU scale 排在 setparams 之后
+        let s3 = mk_spec(vid, true, Some((0, 0, 200, 60)), 160);
+        let f3 = build_video_filters(&gpu_plan(HwApi::D3d12va, "nv12"), &s3, 160, 48);
+        assert_eq!(f3, vec![
+            "fps=5",
+            "scale_d3d12=width=200:height=60:format=nv12:crop_x=0:crop_y=0:crop_w=200:crop_h=60",
+            "hwdownload",
+            "format=nv12",
+            D3D12_COLOR_RESET,
             "scale=160:48",
             "format=rgb24",
         ]);

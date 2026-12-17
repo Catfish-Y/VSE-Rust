@@ -27,26 +27,34 @@ v0.3.0 起不再使用第三方现成包，改为**本仓库按组件白名单�
 - 社区精简包（约 23MB）白名单不匹配：有的缺 `rawvideo` muxer（抽帧直接失败），
   有的缺 `subrip`/`movtext` 解码器（软字幕导出失败）。
 - 自建包只启用 HSE 实际调用的组件（容器 demuxer、视频/文字字幕解码器、
-  `fps`/`crop`/`scale`/`format`/`hwdownload`/`scale_d3d11` 滤镜、`rawvideo`/`srt`/`webvtt` muxer，
-  以及依赖 Windows 自带 d3d11/dxgi 的 D3D11VA 硬件解码 hwaccel），
+  `fps`/`crop`/`scale`/`format`/`hwdownload`/`scale_d3d11`/`scale_d3d12`/`setparams` 滤镜、
+  `rawvideo`/`srt`/`webvtt` muxer，以及依赖 Windows 自带 d3d12/d3d11/dxgi 的
+  D3D12VA（默认）+ D3D11VA（回退）硬件解码 hwaccel），
   关闭其余编码器（仅保留 rawvideo/subrip/srt/webvtt）、网络协议、设备与特效滤镜。
   两个 exe 合计约 **23MB**，相比上述全量包缩减约 **91%**。
 
 HSE 对 FFmpeg 9.1 的改动（LGPL 允许修改，修改源码随仓库提供）：
 
-- `scripts/patches/ffmpeg-scale-d3d11-hse.patch`：
+- `scripts/patches/ffmpeg-scale-d3d11-hse.patch`（D3D11VA 回退链）：
   1. `scale_d3d11` 输出帧池改为单 slice 纹理——D3D11 对 NV12/P010 纹理数组
      （ArraySize>1）+ RENDER_TARGET 返回 `E_INVALIDARG`，上游滤镜初始化即失败；
   2. 新增 `crop_x` / `crop_y` / `crop_w` / `crop_h` 选项，通过
      `VideoProcessorSetStreamSourceRect` 在 GPU 侧裁剪字幕 ROI。
-- 构建时由 `scripts/build-ffmpeg.sh` 自动应用该补丁，`BUILD-INFO.txt` 记录补丁名。
+- `scripts/patches/ffmpeg-scale-d3d12-hse.patch`（D3D12VA 默认链）：
+  1. `scale_d3d12` 新增 `crop_x` / `crop_y` / `crop_w` / `crop_h` 选项，在
+     `D3D12_VIDEO_PROCESS_INPUT_STREAM_ARGUMENTS.Transform.SourceRectangle` 中设置
+     源矩形，在 GPU 侧裁剪字幕 ROI；宽高比字段改为 1:1 方形像素，避免 ROI 与
+     输出宽高比不一致时产生拉伸/留边。
+  2. D3D12 路径在 `hwdownload` 后用 `setparams` 复位滤镜输出的 bt709/tv 色彩元数据，
+     避免 swscale 二次转换造成亮度/色彩偏移（仅滤镜链配置，无需补丁）。
+- 构建时由 `scripts/build-ffmpeg.sh` 自动应用上述补丁，`BUILD-INFO.txt` 记录补丁名。
 
 构建配方与源码锁定（**唯一事实来源**）：
 
 - `scripts/build-ffmpeg.sh` —— 完整 configure 行与组件白名单
 - `scripts/ffmpeg-versions.sh` —— 各组件版本、下载 URL、SHA256（FFmpeg 另做 GPG 验签）
 - `scripts/normalize-pe.py` —— 归零 PE 时间戳，使同配方构建逐字节可复现
-- `scripts/patches/ffmpeg-scale-d3d11-hse.patch` —— 对 FFmpeg 9.1 的修改（LGPL 修改源码）
+- `scripts/patches/ffmpeg-scale-d3d11-hse.patch` / `ffmpeg-scale-d3d12-hse.patch` —— 对 FFmpeg 9.1 的修改（LGPL 修改源码）
 - `.github/workflows/ffmpeg.yml` —— 交叉编译 + Windows 功能冒烟 + 发布为独立 tag
 - 发布包内 `BUILD-INFO.txt` —— 随产物记录版本、源码 URL/SHA256 与完整 configure 行
 - 发布包内 `licenses/` —— FFmpeg LGPL 原文、dav1d/zlib/bzip2 许可原文

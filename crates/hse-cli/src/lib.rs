@@ -3,4 +3,4 @@
 
 pub mod pipeline;
 
-pub use pipeline::run;
+pub use pipeline::{run, run_with_cancel};

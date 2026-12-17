@@ -10,7 +10,7 @@
   import { loadSettings, toSettingsArg } from "./lib/settings.js";
 
   // 与 tauri.conf.json / Cargo.toml 的版本号保持同步
-  const APP_VERSION = "0.5.0";
+  const APP_VERSION = "0.6.0";
   // 与 scripts/build-ffmpeg.sh 的容器白名单对应；文件选择框与拖放共用同一份校验
   const VIDEO_EXTS = [
     "mp4", "m4v", "mov", "mkv", "webm", "avi", "flv", "ts",
@@ -35,6 +35,8 @@
   let manifest = $state(null);
   let errorMsg = $state("");
   let busy = $state(false);
+  let cancelling = $state(false);
+  let confirmCancel = $state(false);
 
   let settings = $state(loadSettings());
   let settingsOpen = $state(false);
@@ -50,7 +52,10 @@
     const un = listen("task-progress", (ev) => {
       if (ev.payload.task_id === taskId) {
         manifest = ev.payload.manifest;
-        if (manifest.status === "done" || manifest.status === "failed") busy = false;
+        if (manifest.status === "done" || manifest.status === "failed" || manifest.status === "cancelled") {
+          busy = false;
+          cancelling = false;
+        }
       }
     });
     return () => { un.then((f) => f()); };
@@ -106,6 +111,8 @@
     manifest = null;
     taskId = "";
     errorMsg = "";
+    cancelling = false;
+    confirmCancel = false;
     await doProbe();
   }
 
@@ -143,6 +150,8 @@
 
   async function startExtract() {
     busy = true;
+    cancelling = false;
+    taskId = "";
     errorMsg = "";
     manifest = null;
     try {
@@ -167,6 +176,32 @@
     }
   }
 
+  // 终止任务：先弹窗确认，再置后端取消令牌；收到 manifest cancelled 事件后恢复空闲
+  function askCancel() {
+    if (busy && taskId && !cancelling) confirmCancel = true;
+  }
+
+  async function doCancel() {
+    confirmCancel = false;
+    if (!taskId || cancelling) return;
+    cancelling = true;
+    try {
+      await invoke("cancel_task", { taskId });
+    } catch (e) {
+      cancelling = false;
+      errorMsg = String(e);
+    }
+  }
+
+  // 设置中心清除应用缓存后：丢弃当前任务引用（后端已清空全部任务目录）
+  function onCacheCleared() {
+    taskId = "";
+    manifest = null;
+    errorMsg = "";
+    cancelling = false;
+    confirmCancel = false;
+  }
+
   // 显示显卡名称而非序号（序号对用户无意义，且换驱动会变）
   let deviceLabel = $derived(
     settings.onnxDevice === "cpu" ? "CPU"
@@ -181,6 +216,10 @@
       : runtime === "openai" ? endpoint.length > 0
       : serverBin.length > 0 && modelPath.length > 0)
   );
+
+  // 运行设备两行显示：解码取实际解析出的协议@设备名，OCR 取实际/目标设备
+  let runtimeDecode = $derived(manifest?.runtime?.decode || (busy ? "准备中…" : "—"));
+  let runtimeOcr = $derived(manifest?.runtime?.ocr || (busy ? "准备中…" : "—"));
 </script>
 
 <header>
@@ -207,6 +246,14 @@
       {seekRequest}
       onSeekHandled={() => (seekRequest = null)}
     />
+    <div class="panel runtime-box" aria-label="运行设备信息">
+      <div class="runtime-line">
+        <span class="muted">视频解码：</span><span class="runtime-val">{runtimeDecode}</span>
+      </div>
+      <div class="runtime-line">
+        <span class="muted">字幕识别：</span><span class="runtime-val">{runtimeOcr}</span>
+      </div>
+    </div>
     {#if errorMsg}<div class="panel err-box">{errorMsg}</div>{/if}
     {#if probe?.has_soft_sub}
       <div class="panel warn">检测到软字幕轨，开始后将直接导出，不进入硬字幕流程。</div>
@@ -263,6 +310,9 @@
         <button disabled={!canStart} onclick={startExtract}>
           {busy ? "处理中…" : "开始提取"}
         </button>
+        <button class="danger" disabled={!busy || !taskId || cancelling} onclick={askCancel}>
+          {cancelling ? "终止中…" : "终止任务"}
+        </button>
       </div>
     </div>
 
@@ -285,7 +335,22 @@
   </div>
 {/if}
 
-<SettingsModal bind:open={settingsOpen} bind:settings />
+{#if confirmCancel}
+  <!-- svelte-ignore a11y_no_static_element_interactions -->
+  <div class="confirm-backdrop" role="presentation" onclick={() => (confirmCancel = false)} onkeydown={(e) => e.key === "Escape" && (confirmCancel = false)}>
+    <!-- svelte-ignore a11y_no_static_element_interactions -->
+    <div class="confirm-card" role="dialog" aria-modal="true" tabindex="-1" aria-label="终止任务确认" onclick={(e) => e.stopPropagation()} onkeydown={(e) => e.stopPropagation()}>
+      <h3>确认终止当前任务？</h3>
+      <p class="muted">终止后当前阶段会立即停止，已完成阶段的缓存保留在任务目录；之后可重新开始提取。</p>
+      <div class="confirm-actions">
+        <button class="secondary" onclick={() => (confirmCancel = false)}>取消</button>
+        <button class="danger" onclick={doCancel}>确认终止</button>
+      </div>
+    </div>
+  </div>
+{/if}
+
+<SettingsModal bind:open={settingsOpen} bind:settings onCacheCleared={onCacheCleared} />
 
 <style>
   header {
@@ -311,9 +376,26 @@
     font-size: 12px; margin-top: 8px;
   }
   .link { background: none; color: var(--accent2); padding: 0; font-size: 12px; }
-  .start-row { margin-top: 16px; }
-  .start-row button { width: 100%; padding: 10px; }
+  .start-row { margin-top: 16px; display: flex; gap: 8px; }
+  .start-row button { flex: 1; padding: 10px; }
+  button.danger { background: #dc2626; }
+  button.danger:hover { background: #ef4444; }
   .err-box { color: var(--err); border-color: var(--err); }
+  .runtime-box { padding: 10px 14px; display: flex; flex-direction: column; gap: 4px; font-size: 13px; }
+  .runtime-line { display: flex; align-items: baseline; line-height: 1.6; }
+  .runtime-val { color: var(--text); word-break: break-all; }
+  .confirm-backdrop {
+    position: fixed; inset: 0; z-index: 70; background: rgba(0, 0, 0, 0.55);
+    display: flex; align-items: center; justify-content: center;
+  }
+  .confirm-card {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
+    width: min(420px, 92vw); padding: 18px 20px; box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+  }
+  .confirm-card h3 { font-size: 15px; font-weight: 600; margin-bottom: 8px; }
+  .confirm-card p { font-size: 13px; line-height: 1.6; }
+  .confirm-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
+  .confirm-actions button { padding: 8px 16px; }
   /* 拖放反馈：pointer-events:none 保证不拦截 webview 层的原生 drop 事件 */
   .drop-overlay {
     position: fixed; inset: 8px; z-index: 50; pointer-events: none;

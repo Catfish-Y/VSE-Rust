@@ -1,14 +1,14 @@
 //! hse-video: M0 预检 + 解码抽帧（FR-M0-01~03）。
 //!
 //! 解码策略：调用系统 ffmpeg/ffprobe 子进程（rawvideo 管道），不引入 C 绑定，
-//! 构建零负担；支持 CPU 软件解码与 D3D11VA 硬件解码（配置 decode.mode）。
+//! 构建零负担；支持 CPU 软件解码与 GPU 硬件解码（默认 D3D12VA，失败回退 D3D11VA；配置 decode.mode）。
 
 pub mod accel;
 pub mod decode;
 pub mod probe;
 
 pub use accel::{
-    append_hwaccel_args, codec_hw_supported, resolve_decode_plan, DecodePlan, HW_CODECS,
+    append_hwaccel_args, codec_hw_supported, resolve_decode_plan, DecodePlan, HwApi, HW_CODECS,
 };
 pub use decode::{
     rgb_to_gray, rgb_to_gray_into, rgb_to_gray_value, FrameReader, FrameReaderSpec, GrayFrame,

@@ -2,14 +2,14 @@
 //!
 //! ## 为什么必须用 DXGI 而不是 WMI
 //! `Win32_VideoController`（WMI）也能给出友好名称，但它的**枚举顺序与
-//! DXGI 适配器顺序不一致**，而 DirectML `device_id` 与 FFmpeg D3D11VA
-//! `-hwaccel_device` 吃的都是 DXGI 适配器序号。直接拿 WMI 的 index 当序号
+//! DXGI 适配器顺序不一致**，而 DirectML `device_id` 与 FFmpeg D3D12VA /
+//! D3D11VA `-hwaccel_device` 吃的都是 DXGI 适配器序号。直接拿 WMI 的 index 当序号
 //! 会选错显卡（例如想选独显却跑了核显）。
 //! 这里用 `CreateDXGIFactory1` + `EnumAdapters1`，序号与两者天然对齐，
 //! 且 `DXGI_ADAPTER_DESC1.Description` 本身就是友好名称（如
 //! "NVIDIA GeForce GTX 1070 with Max-Q Design"），无需额外映射。
 //!
-//! 非 Windows 平台返回空列表（DirectML / D3D11VA 仅 Windows 可用），
+//! 非 Windows 平台返回空列表（DirectML / D3D12VA / D3D11VA 仅 Windows 可用），
 //! 调用方据此隐藏 GPU 选项并回退 CPU。
 
 use serde::{Deserialize, Serialize};
@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 /// 一块可用 GPU 的友好描述。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct GpuInfo {
-    /// DXGI 适配器序号 —— 直接作为 DirectML `device_id` / D3D11VA 适配器序号。
+    /// DXGI 适配器序号 —— 直接作为 DirectML `device_id` / D3D12VA、D3D11VA 适配器序号。
     pub id: i32,
     /// 人类可读显卡名称（不含设备编码/UID）。
     pub name: String,

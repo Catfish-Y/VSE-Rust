@@ -57,9 +57,10 @@ pwsh scripts/fetch-ffmpeg.ps1 -Dest third_party/ffmpeg
 避免 CI 与本机路径差异造成第二个不可复现源。
 
 只启用 HSE 实际用到的组件：常见容器 demuxer、视频与文字字幕解码器、
-`fps`/`crop`/`scale`/`format` 滤镜、`rawvideo`/`srt` muxer，
-以及 D3D11VA 硬件解码（`--enable-d3d11va` + H.264/HEVC/VP9/MPEG-2/VC-1/WMV3 的
-`*_d3d11va(2)_hwaccel`，仅依赖 Windows 自带 d3d11/dxgi）；
+`fps`/`crop`/`scale`/`format`/`setparams`/`hwdownload`/`scale_d3d11`/`scale_d3d12` 滤镜、
+`rawvideo`/`srt` muxer，以及 D3D12VA（默认，`--enable-d3d12va` + 6 个 `*_d3d12va_hwaccel`）
+与 D3D11VA（回退，`--enable-d3d11va` + 12 个 `*_d3d11va(2)_hwaccel`）硬件解码，
+覆盖 H.264/HEVC/VP9/MPEG-2/VC-1/WMV3，仅依赖 Windows 自带 d3d12/d3d11/dxgi；
 关闭其余编码器、网络协议、设备与特效滤镜。静态链接 dav1d / zlib / bzip2，
 产物只依赖 Windows 10+ 自带系统 DLL。
 
@@ -78,4 +79,5 @@ $env:HSE_FFPROBE = "C:\path\to\ffprobe.exe"
 
 需支持：`rawvideo` 管道输出、`fps`/`crop`/`scale` 滤镜、`-f srt` 软字幕导出、
 `ffprobe -print_format json -show_streams -show_format`。
-GPU 解码（可选）另需 `-hwaccels` 含 `d3d11va`；缺失或不支持时 HSE 自动回退 CPU。
+GPU 解码（可选）默认需 `-hwaccels` 含 `d3d12va` 且带 `scale_d3d12` 裁剪补丁与 `setparams`；
+若只有 `d3d11va`（hse5+ 含 `scale_d3d11` 裁剪补丁），HSE 自动回退 D3D11VA；两者都不支持时回退 CPU。

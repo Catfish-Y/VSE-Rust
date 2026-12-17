@@ -1,11 +1,15 @@
 //! M0→M6 编排状态机：内存/调试双模式、断点续跑、软字幕短路、无字幕告警、异常降级。
 //! 默认内存模式：图像中间产物与日志不落盘，仅保留 manifest 等小 JSON；
 //! 调试模式（artifacts.mode=debug / --debug / GUI 开关）：全量落盘便于排查。
+//!
+//! 取消：GUI「终止任务」通过 `CancelToken` 协作式终止（帧循环/识别批次/阶段边界
+//! 检查），manifest 标记为 `cancelled`，已完成阶段保留。
 
 use std::collections::HashMap;
 use std::path::Path;
 
-use hse_core::config::{Config, Roi};
+use hse_core::cancel::CancelToken;
+use hse_core::config::{Config, RecognitionConfig, Roi};
 use hse_core::contract::{FinalSubtitles, FrameRecord, GridSet, RecognitionResult, StripSet, VideoMeta};
 use hse_core::error::{HseError, Result};
 use hse_core::manifest::{Manifest, Stage};
@@ -13,7 +17,70 @@ use hse_core::timeutil;
 use hse_core::workdir::WorkDir;
 use image::{GrayImage, RgbImage};
 
+/// 阶段结果统一处理：普通失败写入 `manifest.fail(stage)`；取消不写失败，
+/// 由外层 `run_with_cancel` 统一标记为 `cancelled`。
+fn stage<T>(mf: &mut Manifest, st: Stage, r: Result<T>) -> Result<T> {
+    if let Err(e) = &r {
+        if !matches!(e, HseError::Cancelled) {
+            let _ = mf.fail(st, &e.to_string());
+        }
+    }
+    r
+}
+
+/// 视频解码设备显示标签：`D3D12VA@<GPU 友好名称>` / `D3D11VA@<GPU 友好名称>` 或 `CPU`。
+/// 协议名取实际探测到的后端（HwApi），D3D12VA 探测失败回退 D3D11VA 时按实际后端显示，
+/// 绝不固定为某一协议；两者都不可用时显示 CPU。
+fn decode_label(plan: &hse_video::DecodePlan) -> String {
+    match (plan.hw_api, &plan.hw_adapter, &plan.adapter_name) {
+        (Some(api), Some(_), Some(name)) => format!("{}@{name}", api.label()),
+        (Some(api), Some(_), None) => api.label().into(),
+        _ => "CPU".into(),
+    }
+}
+
+/// ONNX 识别设备标签：`DirectML@<GPU 友好名称>` / `CPU`。
+/// 抽成纯函数便于单测；GPU 名取 DXGI 友好名称，与设置中心选项一致。
+fn onnx_device_label(gpu_name: Option<&str>) -> String {
+    match gpu_name.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(n) => format!("DirectML@{n}"),
+        None => "CPU".into(),
+    }
+}
+
+/// OCR 设备标签（任务开始时的目标值；M4 建立会话后写入实际值，回退时为 `CPU`）。
+/// GPU 时格式为 `DirectML@<GPU 友好名称>`；非 ONNX 运行时（llama-server / OpenAI）按各自标签显示。
+fn predict_ocr_label(cfg: &RecognitionConfig) -> String {
+    match cfg.runtime.as_str() {
+        "onnx" => {
+            let o = &cfg.onnx;
+            if !(o.wants_gpu() || o.use_dml) {
+                return "CPU".into();
+            }
+            let (_, name) = hse_recognize::gpu::resolve_device_id(o.gpu_id, o.gpu_name.as_deref());
+            onnx_device_label(name.as_deref())
+        }
+        "llama-server" => "llama-server（本地 VLM）".into(),
+        "openai" => "OpenAI 兼容 API".into(),
+        other => other.to_string(),
+    }
+}
+
+/// 兼容入口：不可取消（CLI / HTTP API 使用）。
 pub fn run(cfg: &Config, wd: &WorkDir) -> Result<String> {
+    run_with_cancel(cfg, wd, &CancelToken::new())
+}
+
+/// 可取消入口（GUI「终止任务」使用）：取消时把 manifest 标记为 `cancelled`。
+pub fn run_with_cancel(cfg: &Config, wd: &WorkDir, cancel: &CancelToken) -> Result<String> {
+    let r = run_inner(cfg, wd, cancel);
+    if matches!(&r, Err(HseError::Cancelled)) {
+        let _ = Manifest::mark_file_cancelled(&wd.manifest());
+    }
+    r
+}
+
+fn run_inner(cfg: &Config, wd: &WorkDir, cancel: &CancelToken) -> Result<String> {
     // runtime=onnx：OCR 逐条带识别，强制关闭网格拼图（已确认决策）。
     // 网格拼图对 VLM 有收益，对 det+rec OCR 无收益且切分引入误差。
     let mut cfg = cfg.clone();
@@ -35,6 +102,7 @@ pub fn run(cfg: &Config, wd: &WorkDir) -> Result<String> {
     let video = Path::new(&cfg.video);
     let task_id = format!("hse-{}", timeutil::now_iso8601().replace([':', '-'], "").replace('T', "-").replace('Z', ""));
     let mut mf = Manifest::load_or_create(&wd.manifest(), &task_id, &cfg.video)?;
+    cancel.check()?;
 
     // 配置指纹：检测/条带参数影响 M1+/M2+，识别/网格/后处理参数影响 M3+。
     // imgsrc=rgb-v5 标识当前图像链路（彩色原帧 + 前景加权去重）；旧工作目录
@@ -90,25 +158,40 @@ pub fn run(cfg: &Config, wd: &WorkDir) -> Result<String> {
         mf.save()?;
     }
 
+    // 运行设备展示（GUI 预览下方两行）：解码计划在 M1 前解析一次（CPU 零开销；
+    // GPU 做编码/单帧硬解探测），OCR 先写按配置解析的目标设备，M4 会话建立后写实际值。
+    let decode_plan = hse_video::resolve_decode_plan(video, &cfg.decode);
+    mf.set_runtime_decode(&decode_label(&decode_plan))?;
+    mf.set_runtime_ocr(&predict_ocr_label(&cfg.recognition))?;
+
     // ---- M0 预检 ----
     let meta: VideoMeta = if mf.is_done(Stage::M0) && wd.video_meta().is_file() {
         wd.load_json(&wd.video_meta())?
     } else {
+        cancel.check()?;
         mf.start(Stage::M0)?;
-        let m = hse_video::probe_video(video).map_err(|e| { let _ = mf.fail(Stage::M0, &e.to_string()); e })?;
+        let m = stage(&mut mf, Stage::M0, hse_video::probe_video(video))?;
         wd.save_json(&wd.video_meta(), &m)?;
         // 探测帧 + ROI 候选：调试模式落盘 PNG，内存模式只保留灰度图
         let gray: Vec<GrayImage> = if debug {
-            let probes = hse_video::decode::extract_probe_frames_sized(
-                video, m.duration, 16, cfg.detection.probe_frame_width, &wd.probe_frames(),
-                Some((m.width, m.height)), &cfg.decode,
-            ).map_err(|e| { let _ = mf.fail(Stage::M0, &e.to_string()); e })?;
+            let probes = stage(
+                &mut mf,
+                Stage::M0,
+                hse_video::decode::extract_probe_frames_sized(
+                    video, m.duration, 16, cfg.detection.probe_frame_width, &wd.probe_frames(),
+                    Some((m.width, m.height)), &cfg.decode, cancel,
+                ),
+            )?;
             probes.into_iter().map(|(_, g, _)| g).collect()
         } else {
-            hse_video::decode::extract_probe_frames_gray(
-                video, m.duration, 16, cfg.detection.probe_frame_width,
-                Some((m.width, m.height)), &cfg.decode,
-            ).map_err(|e| { let _ = mf.fail(Stage::M0, &e.to_string()); e })?
+            stage(
+                &mut mf,
+                Stage::M0,
+                hse_video::decode::extract_probe_frames_gray(
+                    video, m.duration, 16, cfg.detection.probe_frame_width,
+                    Some((m.width, m.height)), &cfg.decode, cancel,
+                ),
+            )?
         };
         // 换算分母取探测帧实际宽度：视频较窄时抽帧只缩不涨，用配置值会反向压缩候选。
         let probe_w = hse_video::decode::probe_frame_width(m.width, cfg.detection.probe_frame_width);
@@ -133,6 +216,7 @@ pub fn run(cfg: &Config, wd: &WorkDir) -> Result<String> {
 
     // 软字幕短路（FR-M0-01）
     if meta.has_soft_sub {
+        cancel.check()?;
         let out_srt = wd.output().join(format!("{}.srt", hse_output::output_stem(&cfg.video)));
         // 使用真实 ffmpeg 流序号：首条 subtitle 可能是 PGS/DVD 图形字幕，
         // 写死 0 会让 `-c:s srt` 命中图形轨而失败。
@@ -146,12 +230,10 @@ pub fn run(cfg: &Config, wd: &WorkDir) -> Result<String> {
         return Ok(format!("检测到软字幕轨，已直接导出: {}", out_srt.display()));
     }
 
-    // 解码方式：解析一次并缓存（M1 两次 FrameReader 顺序解码共用同一计划；
-    // M0 探测帧与 GUI 预览的 seek 抽帧固定走 CPU，见 hse-video decode::seek_raw）。
-    // GPU 请求不可用（编码不支持/设备不存在/硬解探测失败）时回退 CPU 并写入告警。
+    // 解码请求 GPU 但不可用（编码不支持/设备不存在/D3D12VA 与 D3D11VA 探测均失败）
+    // 时回退 CPU 并告警；仅 D3D12VA 失败但 D3D11VA 成功时不会进入这里（日志有告警）。
     if cfg.decode.wants_gpu() {
-        let plan = hse_video::resolve_decode_plan(video, &cfg.decode);
-        if let Some(reason) = &plan.fallback_reason {
+        if let Some(reason) = &decode_plan.fallback_reason {
             mf.warn(format!("GPU 解码不可用，已回退 CPU：{reason}"))?;
         }
     }
@@ -167,6 +249,7 @@ pub fn run(cfg: &Config, wd: &WorkDir) -> Result<String> {
     let frames: Vec<FrameRecord> = if mf.is_done(Stage::M1) && wd.frames_json().is_file() {
         wd.load_json(&wd.frames_json())?
     } else {
+        cancel.check()?;
         mf.start(Stage::M1)?;
         let roi = resolve_roi(cfg, &meta, wd)?;
         let roi = match roi {
@@ -174,9 +257,9 @@ pub fn run(cfg: &Config, wd: &WorkDir) -> Result<String> {
             None => {
                 // 无候选带：空 SRT + 告警（FR-ERR-03）
                 mf.warn("no_subtitle_detected: 未定位到字幕带")?;
+                cancel.check()?;
                 let empty = FinalSubtitles { video: cfg.video.clone(), language: cfg.output.language.clone(), subtitles: vec![] };
-                let outs = hse_output::write_outputs(&empty, &cfg.output.formats, &cfg.output.encoding, wd)
-                    .map_err(|e| { let _ = mf.fail(Stage::M6, &e.to_string()); e })?;
+                let outs = stage(&mut mf, Stage::M6, hse_output::write_outputs(&empty, &cfg.output.formats, &cfg.output.encoding, wd))?;
                 mf.outputs = outs.clone();
                 for s in [Stage::M1, Stage::M2, Stage::M3, Stage::M4, Stage::M5] { mf.skip(s, "无字幕带")?; }
                 mf.finish(Stage::M6, &outs.join(", "))?;
@@ -189,16 +272,16 @@ pub fn run(cfg: &Config, wd: &WorkDir) -> Result<String> {
             1.0 / cfg.detection.search_fps,
             &cfg.recognition.ocr_density,
         );
-        let out = run_detection_stream(video, &meta, roi, cfg, wd, debug, &mut mf, |rec, rgb, mask| {
+        let run = run_detection_stream(video, &meta, roi, cfg, wd, debug, cancel, &mut mf, |rec, rgb, mask| {
             builder.push(rec, rgb, mask)
-        })
-        .map_err(|e| { let _ = mf.fail(Stage::M1, &e.to_string()); e })?;
+        });
+        let out = stage(&mut mf, Stage::M1, run)?;
         for w in &out.warnings { mf.warn(w.clone())?; }
         if out.frames.iter().all(|f| !f.has_subtitle) {
             mf.warn("no_subtitle_detected: ROI 内无字幕帧")?;
+            cancel.check()?;
             let empty = FinalSubtitles { video: cfg.video.clone(), language: cfg.output.language.clone(), subtitles: vec![] };
-            let outs = hse_output::write_outputs(&empty, &cfg.output.formats, &cfg.output.encoding, wd)
-                .map_err(|e| { let _ = mf.fail(Stage::M6, &e.to_string()); e })?;
+            let outs = stage(&mut mf, Stage::M6, hse_output::write_outputs(&empty, &cfg.output.formats, &cfg.output.encoding, wd))?;
             mf.outputs = outs.clone();
             for s in [Stage::M2, Stage::M3, Stage::M4, Stage::M5] { mf.skip(s, "无字幕帧")?; }
             mf.finish(Stage::M1, "detection/frames.json")?;
@@ -209,10 +292,9 @@ pub fn run(cfg: &Config, wd: &WorkDir) -> Result<String> {
         let frames = out.frames;
         mf.finish(Stage::M1, "detection/frames.json")?;
 
+        cancel.check()?;
         mf.start(Stage::M2)?;
-        let (set, imgs, stats) = builder
-            .finish(wd, debug)
-            .map_err(|e| { let _ = mf.fail(Stage::M2, &e.to_string()); e })?;
+        let (set, imgs, stats) = stage(&mut mf, Stage::M2, builder.finish(wd, debug))?;
         tracing::info!(dedup_ratio = 1.0 - stats.kept_frames as f64 / stats.input_frames.max(1) as f64, "去重统计");
         mf.finish(Stage::M2, "strips/strips.json")?;
         strips_opt = Some(set);
@@ -227,12 +309,14 @@ pub fn run(cfg: &Config, wd: &WorkDir) -> Result<String> {
             if mf.is_done(Stage::M2) && wd.strips_json().is_file() {
                 wd.load_json(&wd.strips_json())?
             } else {
+                cancel.check()?;
                 mf.start(Stage::M2)?;
-                let (set, stats) = hse_strip::build_strips_with_density(
+                let build = hse_strip::build_strips_with_density(
                     &frames, &wd.source_frames(), &wd.cleared_images(), &cfg.strip,
                     &cfg.recognition.ocr_density, wd,
                     |p| { let _ = mf.set_progress(Stage::M2, p); },
-                ).map_err(|e| { let _ = mf.fail(Stage::M2, &e.to_string()); e })?;
+                );
+                let (set, stats) = stage(&mut mf, Stage::M2, build)?;
                 tracing::info!(dedup_ratio = 1.0 - stats.kept_frames as f64 / stats.input_frames.max(1) as f64, "去重统计");
                 mf.finish(Stage::M2, "strips/strips.json")?;
                 set
@@ -245,15 +329,14 @@ pub fn run(cfg: &Config, wd: &WorkDir) -> Result<String> {
     let grids: GridSet = if mf.is_done(Stage::M3) && wd.grids_json().is_file() {
         wd.load_json(&wd.grids_json())?
     } else {
+        cancel.check()?;
         mf.start(Stage::M3)?;
         let set = if let Some(imgs) = &strip_images {
-            let (g, gis) = hse_grid::pack_grids_with_images(&strips, imgs, &cfg.grid, wd, debug)
-                .map_err(|e| { let _ = mf.fail(Stage::M3, &e.to_string()); e })?;
+            let (g, gis) = stage(&mut mf, Stage::M3, hse_grid::pack_grids_with_images(&strips, imgs, &cfg.grid, wd, debug))?;
             grid_images = Some(gis);
             g
         } else {
-            hse_grid::pack_grids(&strips, &wd.root, &cfg.grid, wd)
-                .map_err(|e| { let _ = mf.fail(Stage::M3, &e.to_string()); e })?
+            stage(&mut mf, Stage::M3, hse_grid::pack_grids(&strips, &wd.root, &cfg.grid, wd))?
         };
         mf.finish(Stage::M3, "grids/grids.json")?;
         set
@@ -263,22 +346,25 @@ pub fn run(cfg: &Config, wd: &WorkDir) -> Result<String> {
     let recognition: RecognitionResult = if mf.is_done(Stage::M4) && wd.results_json().is_file() {
         wd.load_json(&wd.results_json())?
     } else {
+        cancel.check()?;
         mf.start(Stage::M4)?;
         let log_dir = if debug { Some(wd.logs()) } else { None };
-        let mut engine = hse_recognize::build_recognizer(&cfg.recognition, log_dir.as_deref())
-            .map_err(|e| { let _ = mf.fail(Stage::M4, &e.to_string()); e })?;
+        let built = hse_recognize::build_recognizer(&cfg.recognition, log_dir.as_deref());
+        let mut engine = stage(&mut mf, Stage::M4, built)?;
+        // 会话建立后写实际执行设备（覆盖任务开始时的目标预测；回退 CPU 时此处为 CPU）
+        mf.set_runtime_ocr(&engine.runtime_label)?;
         let res = if let Some(gis) = &grid_images {
             hse_recognize::recognize_grids_with_images(
-                &grids, gis, &cfg.recognition, wd, engine.recognizer.as_mut(),
+                &grids, gis, &cfg.recognition, wd, engine.recognizer.as_mut(), cancel,
                 |p| { let _ = mf.set_progress(Stage::M4, p); },
             )
         } else {
             hse_recognize::recognize_grids(
-                &grids, &cfg.recognition, wd, engine.recognizer.as_mut(),
+                &grids, &cfg.recognition, wd, engine.recognizer.as_mut(), cancel,
                 |p| { let _ = mf.set_progress(Stage::M4, p); },
             )
         };
-        let result = res.map_err(|e| { let _ = mf.fail(Stage::M4, &e.to_string()); e })?;
+        let result = stage(&mut mf, Stage::M4, res)?;
         let review = result.items.iter().filter(|i| i.review_required).count();
         if review > 0 { mf.warn(format!("{review} 条字幕标记 review_required"))?; }
         mf.finish(Stage::M4, "recognition/results.json")?;
@@ -289,17 +375,18 @@ pub fn run(cfg: &Config, wd: &WorkDir) -> Result<String> {
     let final_subs = if mf.is_done(Stage::M5) && wd.merged_json().is_file() {
         wd.load_json(&wd.merged_json())?
     } else {
+        cancel.check()?;
         mf.start(Stage::M5)?;
-        let subs = hse_post::postprocess(&recognition, &strips, &cfg.post, &cfg.video, &cfg.output.language, wd)
-            .map_err(|e| { let _ = mf.fail(Stage::M5, &e.to_string()); e })?;
+        let post = hse_post::postprocess(&recognition, &strips, &cfg.post, &cfg.video, &cfg.output.language, wd);
+        let subs = stage(&mut mf, Stage::M5, post)?;
         mf.finish(Stage::M5, "post/merged.json")?;
         subs
     };
 
     // ---- M6 输出 ----
+    cancel.check()?;
     mf.start(Stage::M6)?;
-    let outputs = hse_output::write_outputs(&final_subs, &cfg.output.formats, &cfg.output.encoding, wd)
-        .map_err(|e| { let _ = mf.fail(Stage::M6, &e.to_string()); e })?;
+    let outputs = stage(&mut mf, Stage::M6, hse_output::write_outputs(&final_subs, &cfg.output.formats, &cfg.output.encoding, wd))?;
     mf.outputs = outputs.clone();
     mf.finish(Stage::M6, &outputs.join(", "))?;
     if final_subs.subtitles.is_empty() {
@@ -328,6 +415,7 @@ fn resolve_roi(cfg: &Config, meta: &VideoMeta, wd: &WorkDir) -> Result<Option<Ro
 }
 
 /// M1 检测：VSF 优先（仅调试模式执行，产物解析未实现），失败降级 native（FR-ERR-02）。
+#[allow(clippy::too_many_arguments)]
 fn run_detection_stream(
     video: &Path,
     meta: &VideoMeta,
@@ -335,9 +423,11 @@ fn run_detection_stream(
     cfg: &Config,
     wd: &WorkDir,
     debug: bool,
+    cancel: &CancelToken,
     mf: &mut Manifest,
     on_frame: impl FnMut(&FrameRecord, RgbImage, GrayImage) -> Result<()>,
 ) -> Result<hse_detect::DetectionOutput> {
+    cancel.check()?;
     if cfg.detection.engine == "vsf" {
         if !debug {
             mf.warn("内存模式跳过 VSF（产物解析未实现且避免落盘），使用 native")?;
@@ -359,7 +449,7 @@ fn run_detection_stream(
         }
     }
     hse_detect::detect_native_stream(
-        video, meta, roi, &cfg.detection, &cfg.decode, wd, debug, on_frame, |p| {
+        video, meta, roi, &cfg.detection, &cfg.decode, cancel, wd, debug, on_frame, |p| {
             let _ = mf.set_progress(Stage::M1, p);
         }
     )
@@ -386,4 +476,59 @@ fn run_vsf(video: &Path, roi: Roi, cfg: &Config, wd: &WorkDir, vsf: &str) -> Res
         return Err(HseError::external("VideoSubFinder", format!("退出码 {:?}", output.status.code())));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_label_formats_cpu_and_gpu() {
+        assert_eq!(decode_label(&hse_video::DecodePlan::cpu()), "CPU");
+        let p12 = hse_video::DecodePlan {
+            hw_api: Some(hse_video::HwApi::D3d12va),
+            hw_adapter: Some(1),
+            adapter_name: Some("Intel(R) UHD Graphics 630".into()),
+            fallback_reason: None,
+            hw_format: Some("nv12"),
+        };
+        assert_eq!(decode_label(&p12), "D3D12VA@Intel(R) UHD Graphics 630");
+        let p11 = hse_video::DecodePlan {
+            hw_api: Some(hse_video::HwApi::D3d11va),
+            hw_adapter: Some(1),
+            adapter_name: Some("Intel(R) UHD Graphics 630".into()),
+            fallback_reason: None,
+            hw_format: Some("nv12"),
+        };
+        assert_eq!(decode_label(&p11), "D3D11VA@Intel(R) UHD Graphics 630");
+        let fallback = hse_video::DecodePlan {
+            hw_api: None,
+            hw_adapter: None,
+            adapter_name: None,
+            fallback_reason: Some("x".into()),
+            hw_format: None,
+        };
+        assert_eq!(decode_label(&fallback), "CPU");
+    }
+
+    #[test]
+    fn onnx_device_label_formats_directml_and_cpu() {
+        assert_eq!(
+            onnx_device_label(Some("Intel(R) UHD Graphics 630")),
+            "DirectML@Intel(R) UHD Graphics 630"
+        );
+        assert_eq!(onnx_device_label(Some("  ")), "CPU");
+        assert_eq!(onnx_device_label(None), "CPU");
+    }
+
+    #[test]
+    fn predict_ocr_label_cpu_and_external_runtimes() {
+        let mut r = RecognitionConfig::default();
+        r.onnx.device = "cpu".into();
+        assert_eq!(predict_ocr_label(&r), "CPU");
+        r.runtime = "llama-server".into();
+        assert_eq!(predict_ocr_label(&r), "llama-server（本地 VLM）");
+        r.runtime = "openai".into();
+        assert_eq!(predict_ocr_label(&r), "OpenAI 兼容 API");
+    }
 }

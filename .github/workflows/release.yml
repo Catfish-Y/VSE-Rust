@@ -70,7 +70,7 @@ jobs:
     needs: reuse
     if: needs.reuse.outputs.hit == 'true'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # CI 的 upload-artifact 上传的是"文件本身"，artifact 根目录即该文件，
       # 因此下载后直接得到 dist/hse-windows-x64.zip（不会多一层目录）。
@@ -131,7 +131,7 @@ jobs:
           fi
 
       - name: Publish Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ steps.tag.outputs.value }}
           files: |
@@ -139,28 +139,31 @@ jobs:
             dist/hse-desktop-windows-x64-setup.exe
           generate_release_notes: true
           body: |
-            ## 本次更新（v0.5.1）
+            ## 本次更新（v0.6.0）
 
-            **GPU 硬解管线重写（FFmpeg 配方 hse5）**：GPU 解码改为在 GPU 侧完成
-            `fps` 降采样与字幕 ROI 裁剪（`scale_d3d11` VPP 源矩形），经 `hwdownload`
-            只回读 ROI 小帧到 CPU，不再逐帧下载 4K 全幅；自建 FFmpeg 新增 `hwdownload`
-            与 `scale_d3d11`（补丁：单 slice 输出池修复 NV12 纹理数组创建失败、GPU 侧
-            裁剪、输入视图 FourCC 回退兼容 Intel 驱动）。不支持的编码/显卡或硬解失败
-            自动回退 CPU 并记录告警，输出尺寸与时间轴语义与 CPU 解码一致（像素为硬解
-            路径，与软解存在 ≤1 灰阶级差异）。实测 4K H.264 60s 片段：Intel UHD630
-            6.7s（旧逐帧回读 26s）、NVIDIA GTX1070 10.2s，CPU 软解 9.9s；M0 探测帧与
-            GUI 预览的 seek 抽帧固定走 CPU（避免每次初始化 GPU 设备的额外开销）。
+            **GPU 解码默认升级为 D3D12VA（失败自动回退 D3D11VA）**：GPU 模式优先走
+            `d3d12va`，在 GPU 侧完成 `fps` 降采样与字幕 ROI 裁剪
+            （`scale_d3d12` VPP `SourceRectangle` 源矩形），经 `hwdownload` 只回读 ROI
+            小帧，并用 `setparams` 复位滤镜写入的 bt709/tv 色彩元数据（避免灰度偏移）；
+            D3D12VA 探测失败（旧 FFmpeg / 驱动不支持 / 编码不兼容）自动回退 D3D11VA
+            （hse5 链），两者都失败才回退 CPU 并记录告警。配套 FFmpeg 配方升级 hse6
+            （启用 `--enable-d3d12va` 与 6 个 `*_d3d12va` hwaccel、新增
+            `scale_d3d12`/`setparams` 滤镜与 ROI 裁剪补丁）。主界面预览下方两行实时显示
+            真实生效设备：视频解码 `D3D12VA@<显卡>` / `D3D11VA@<显卡>` / `CPU`，字幕识别
+            `DirectML@<显卡>` / `CPU`。
 
-            **OCR DirectML GPU 推理真正生效**：ONNX Runtime 改用 NuGet
-            `Microsoft.ML.OnnxRuntime.DirectML` 1.22.0 的 win-x64 `onnxruntime.dll`
-            （含 DirectML EP；此前官方 CPU-only 包缺 DML 导出符号，导致推理静默回退
-            CPU），依赖镜像升级为 `deps-v2`，打包时校验 DML 导出符号；同时修正 EP
-            注册失败仍打印“GPU 会话已建立”的假阳性，失败时明确告警并回退 CPU。
+            **识别批大小真正生效**：此前 ONNX 只在单条带内按 `rec_batch` 分块，而普通
+            字幕每条带只有一个文本框，批恒为 1，调节 8/64/500 均无变化。现改为把全部
+            条带的文本框合并后按 `rec_batch` 跨条带统一送 rec 模型（并省去内存模式的
+            PNG 往返），上限提升到 1000；识别结果不变，大批量可显著提高吞吐。
 
-            **外部依赖自托管镜像**：PP-OCRv6 三档模型、ONNX Runtime 1.22.0、
-            DirectML 1.15.2 由本仓库 `deps-v2` 镜像分发，仅首次从上游下载并打包，
-            之后 CI/Release 只从镜像拉取并逐文件校验 SHA256，避免重复请求外部链接
-            导致失败或被限流。
+            **任务终止与缓存清理**：GUI 新增「终止任务」按钮（弹窗确认后协作式停止，
+            帧循环/识别批/阶段边界检查，已完成阶段保留、可续跑）；设置中心新增「缓存与
+            维护」，一键清除全部历史任务存储（任务运行中拒绝清理）。
+
+            **CI/Release 构建提速**：修复「先 cargo build 再 tauri build」实际未复用、
+            workspace crate 全量重编的问题，改为单次 tauri 构建同时产出 CLI/server/desktop；
+            所有 action 升至 Node 24 大版本，清除 Node 20 弃用告警。
 
             ---
 
@@ -175,7 +178,7 @@ jobs:
     needs: reuse
     if: needs.reuse.outputs.hit != 'true'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -185,7 +188,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Setup Node (tauri workspace context)
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: 22
 
@@ -270,7 +273,7 @@ jobs:
 
       # 冒烟已校验过的模型直接给 build job 复用，避免重复下载 168MB
       - name: Upload verified models
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: verified-models
           path: ci-assets/models
@@ -284,7 +287,7 @@ jobs:
     outputs:
       filled: ${{ steps.probe.outputs.filled }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - id: probe
         shell: pwsh
         run: |
@@ -316,7 +319,7 @@ jobs:
       needs.reuse.outputs.hit != 'true' && needs.smoke.result == 'success' &&
       (needs.ffmpeg-bootstrap.result == 'success' || needs.ffmpeg-bootstrap.result == 'skipped')
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # 同步默认分支最新 FFmpeg 清单（引导回填提交可能晚于 tag/checkout）
       - name: Sync FFmpeg manifest
@@ -354,28 +357,14 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Setup Node
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: 22
 
-      - name: Build frontend
+      # 只安装前端依赖；前端产物由 tauri build 的 beforeBuildCommand 生成。
+      - name: Install frontend dependencies
         working-directory: app
-        run: |
-          npm install
-          npm run build
-
-      # 测试已由 smoke job 前置完成（含 ONNX 真实推理门禁）。
-      # 与 ci.yml 的 package job 完全同构：一次编译出 CLI + server + desktop。
-      # target / feature / profile 必须与后面的 tauri build 一致，否则 Tauri 会
-      # 重编整个依赖树（tauri build 强制追加 tauri/custom-protocol feature）。
-      # 多 -p 下 `--features tauri/custom-protocol` 合法：根 resolver="2" 走
-      # cargo 的 members_with_features_new，只要任一选中包（hse-desktop）声明了
-      # tauri 依赖即可命中。详见 ci.yml 同处注释。
-      - name: Build release binaries (CLI + server + desktop)
-        run: >-
-          cargo build --release --target x86_64-pc-windows-msvc --bins
-          --features tauri/custom-protocol
-          -p hse-cli -p hse-api -p hse-desktop
+        run: npm install
 
       - name: Download ffmpeg (自建精简 LGPL 构建, x64)
         shell: pwsh
@@ -399,7 +388,7 @@ jobs:
 
       # 复用 smoke job 已下载并校验过的三档模型（同一份字节，避免二次下载与版本漂移）
       - name: Download verified models from smoke job
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: verified-models
           path: verified-models
@@ -426,13 +415,18 @@ jobs:
             }
           }
 
-      # 复用上面已编译好的 hse-desktop.exe（cargo 判定最新即跳过编译），只做 NSIS 打包。
-      # `--` 后的参数透传给 cargo；tauri 自身追加 --bins，-p 限定只编桌面包。
-      - name: Build desktop installer (NSIS, 内嵌 ffmpeg + ORT + DirectML + 模型)
+      # 测试已由 smoke job 前置完成（含 ONNX 真实推理门禁）。
+      # 与 ci.yml 的 package job 同构：CLI + server + desktop 都在这一次 tauri build
+      # 内编译，同时完成 NSIS 打包（不再单独跑 cargo build——实测 tauri build 会以
+      # 单包选择从 app/src-tauri 重新调用 cargo，本地 crate 不会被复用，详见 ci.yml）。
+      # `--` 后的参数透传给 cargo；tauri 自身追加 --bins / --features
+      # tauri/custom-protocol / --release / --target。
+      - name: Build desktop installer + CLI/server (NSIS, 单次编译, 内嵌 ffmpeg + ORT + DirectML + 模型)
         working-directory: app
         run: >-
           npx tauri build --target x86_64-pc-windows-msvc
-          --config src-tauri/tauri.release.conf.json -- -p hse-desktop
+          --config src-tauri/tauri.release.conf.json
+          -- -p hse-cli -p hse-api -p hse-desktop
 
       - name: Package portable zip (CLI + server + GUI + 全部运行时资产)
         shell: pwsh
@@ -512,7 +506,7 @@ jobs:
           fi
 
       - name: Publish Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ steps.tag.outputs.value }}
           files: |

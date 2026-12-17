@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use base64::Engine;
+use hse_core::cancel::CancelToken;
 use hse_core::config::{Config, DecodeConfig, Roi};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -54,9 +55,16 @@ impl From<RoiArg> for Roi {
     }
 }
 
+#[derive(Clone)]
+pub struct TaskRecord {
+    pub workdir: PathBuf,
+    /// 协作式取消令牌（「终止任务」置位，流水线在帧循环/识别批次间退出）
+    pub cancel: CancelToken,
+}
+
 #[derive(Default)]
 pub struct TaskState {
-    tasks: Mutex<HashMap<String, PathBuf>>,
+    tasks: Mutex<HashMap<String, TaskRecord>>,
     /// 全局任务并发上限（识别阶段吃 CPU/显存，避免多任务叠加）
     running: Mutex<u32>,
 }
@@ -266,7 +274,11 @@ async fn start_extract(
         }
     };
     let _ = wd.save_json(&wd.config(), &cfg);
-    state.tasks.lock().map_err(err_str)?.insert(task_id.clone(), workdir.clone());
+    let cancel = CancelToken::new();
+    state.tasks.lock().map_err(err_str)?.insert(
+        task_id.clone(),
+        TaskRecord { workdir: workdir.clone(), cancel: cancel.clone() },
+    );
     let log_dir = if debug { Some(wd.logs()) } else { None };
     hse_core::logging::init(log_dir.as_deref(), false);
 
@@ -276,18 +288,21 @@ async fn start_extract(
     let cfg2 = cfg.clone();
     let wd2 = wd.clone();
     let flag = Arc::clone(&done_flag);
+    let cancel2 = cancel.clone();
     let spawn_res = std::thread::Builder::new()
         .name(format!("hse-task-{task_id}"))
         .stack_size(8 * 1024 * 1024)
         .spawn(move || {
-            match hse_cli::run(&cfg2, &wd2) {
+            match hse_cli::run_with_cancel(&cfg2, &wd2, &cancel2) {
                 Ok(s) => tracing::info!("{s}"),
+                Err(hse_core::HseError::Cancelled) => tracing::info!("任务已终止（用户取消）"),
                 Err(e) => tracing::error!("{e}"),
             }
             flag.store(true, Ordering::SeqCst);
         });
     if let Err(e) = spawn_res {
         if let Ok(mut r) = state.running.lock() { *r = r.saturating_sub(1); }
+        if let Ok(mut t) = state.tasks.lock() { t.remove(&task_id); }
         return Err(err_str(e));
     }
 
@@ -306,7 +321,7 @@ async fn start_extract(
                     if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
                         let status = v.get("status").and_then(|s| s.as_str()).unwrap_or("").to_string();
                         let _ = app2.emit("task-progress", TaskStatus { task_id: tid.clone(), manifest: v });
-                        if status == "done" || status == "failed" { break; }
+                        if status == "done" || status == "failed" || status == "cancelled" { break; }
                     }
                 }
             }
@@ -387,17 +402,65 @@ fn default_settings() -> serde_json::Value {
 
 #[tauri::command]
 async fn task_status(state: State<'_, TaskState>, task_id: String) -> Result<serde_json::Value, String> {
-    let workdir = state.tasks.lock().map_err(err_str)?.get(&task_id).cloned()
+    let workdir = state.tasks.lock().map_err(err_str)?.get(&task_id).map(|r| r.workdir.clone())
         .ok_or_else(|| format!("任务不存在: {task_id}"))?;
     let text = std::fs::read_to_string(workdir.join("manifest.json")).map_err(err_str)?;
     serde_json::from_str(&text).map_err(err_str)
+}
+
+/// 终止当前任务：置取消令牌，流水线在帧循环/识别批次/阶段边界退出，
+/// manifest 由 pipeline::run_with_cancel 标记为 cancelled；进度轮询随之中止并释放并发额度。
+#[tauri::command]
+async fn cancel_task(state: State<'_, TaskState>, task_id: String) -> Result<(), String> {
+    let rec = state.tasks.lock().map_err(err_str)?.get(&task_id).cloned();
+    match rec {
+        Some(r) => {
+            r.cancel.cancel();
+            Ok(())
+        }
+        None => Err(format!("任务不存在: {task_id}")),
+    }
+}
+
+#[derive(Serialize)]
+pub struct ClearCacheResult {
+    pub removed_tasks: usize,
+}
+
+/// 清除应用缓存：删除全部历史任务存储（`app_data_dir/tasks` 下各任务目录），
+/// 并清空内存任务记录。有任务运行时拒绝（避免删除正在使用的目录）。
+#[tauri::command]
+async fn clear_cache(app: AppHandle, state: State<'_, TaskState>) -> Result<ClearCacheResult, String> {
+    {
+        let running = state.running.lock().map_err(err_str)?;
+        if *running > 0 {
+            return Err("有任务正在运行，请先终止任务并等待结束后再清除缓存".into());
+        }
+    }
+    let root = app.path().app_data_dir().map_err(err_str)?.join("tasks");
+    let mut removed_tasks = 0usize;
+    if root.is_dir() {
+        for entry in std::fs::read_dir(&root).map_err(err_str)? {
+            let entry = entry.map_err(err_str)?;
+            let path = entry.path();
+            if path.is_dir() {
+                std::fs::remove_dir_all(&path)
+                    .map_err(|e| format!("删除任务目录失败 {}: {e}", path.display()))?;
+                removed_tasks += 1;
+            } else if path.is_file() {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+    state.tasks.lock().map_err(err_str)?.clear();
+    Ok(ClearCacheResult { removed_tasks })
 }
 
 /// 读取输出产物文本（仅 output/ 下单层文件名，防穿越）。
 /// `file` 为空时自动选取 output/ 下首个 .srt（输出文件按源视频名命名）。
 #[tauri::command]
 async fn read_output(state: State<'_, TaskState>, task_id: String, file: Option<String>) -> Result<String, String> {
-    let workdir = state.tasks.lock().map_err(err_str)?.get(&task_id).cloned()
+    let workdir = state.tasks.lock().map_err(err_str)?.get(&task_id).map(|r| r.workdir.clone())
         .ok_or_else(|| format!("任务不存在: {task_id}"))?;
     let out_dir = workdir.join("output");
     let name = match file.filter(|s| !s.trim().is_empty()) {
@@ -421,7 +484,7 @@ async fn read_output(state: State<'_, TaskState>, task_id: String, file: Option<
 /// 在资源管理器中打开任务输出目录。
 #[tauri::command]
 async fn open_output_dir(state: State<'_, TaskState>, task_id: String) -> Result<(), String> {
-    let workdir = state.tasks.lock().map_err(err_str)?.get(&task_id).cloned()
+    let workdir = state.tasks.lock().map_err(err_str)?.get(&task_id).map(|r| r.workdir.clone())
         .ok_or_else(|| format!("任务不存在: {task_id}"))?;
     let out = workdir.join("output");
     hse_core::proc::command_no_window("explorer").arg(&out).spawn().map_err(err_str)?;
@@ -435,7 +498,7 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .manage(TaskState::default())
         .invoke_handler(tauri::generate_handler![
-            probe_video, start_extract, task_status, read_output, open_output_dir,
+            probe_video, start_extract, task_status, cancel_task, clear_cache, read_output, open_output_dir,
             video_frame, default_settings, list_gpus
         ])
         .run(tauri::generate_context!())
