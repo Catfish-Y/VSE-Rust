@@ -1,8 +1,6 @@
 //! 纯 Rust 图像操作（M-C1）：det/rec 预处理所需的缩放与张量化。
-//!
-//! v0.3.0：主路径改为**真彩色 RGB**（M1 落盘原帧 → M2 条带 → 此处）。
-//! PP-OCRv6 在自然彩色图上训练，真彩色输入比"灰度复制三通道"更贴合训练分布。
-//! 灰度版函数保留：VLM 档与单测参照路径仍需要，且作为彩色路径的数值基准。
+//! 主路径为真彩色 RGB（M1 原帧 → M2 条带 → 此处），贴合 PP-OCRv6 训练分布；
+//! 灰度版保留供 VLM 档与单测数值基准。
 
 /// 双线性缩放任意图（通道交错 HWC）。返回新缓冲。
 pub fn resize_hwc(src: &[u8], w: usize, h: usize, c: usize, nw: usize, nh: usize) -> Vec<u8> {
@@ -38,8 +36,7 @@ pub fn resize_hwc(src: &[u8], w: usize, h: usize, c: usize, nw: usize, nh: usize
     out
 }
 
-/// N3 修复：把等比缩放后的 HWC 图像**右/下补零**到目标尺寸
-/// （PaddleOCR det 的 resize + pad 语义，替代宽高各自独立取 32 倍数的双轴拉伸）。
+/// 把等比缩放后的 HWC 图像右/下补零到目标尺寸（PaddleOCR det 的 resize+pad 语义）。
 /// 要求 nw≥w、nh≥h；尺寸相同时直接复制返回。
 pub fn pad_hwc(src: &[u8], w: usize, h: usize, c: usize, nw: usize, nh: usize) -> Vec<u8> {
     assert!(nw >= w && nh >= h && c > 0);
@@ -151,7 +148,7 @@ pub fn rec_batch_gray_to_chw(
     batch
 }
 
-/// rec 批量预处理（**真彩色**版，v0.3.0 主路径）：
+/// rec 批量预处理（真彩色，主路径）：
 /// RGB 裁剪图直接写入统一批张量 (N, 3, H, max_w)。
 /// 每图按纵横比缩放到高 H、宽 resized_w，右侧零填充（np.zeros 语义）。
 /// 三通道各自独立双线性采样，保留字幕颜色与描边对比。

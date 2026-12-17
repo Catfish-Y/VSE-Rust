@@ -10,3 +10,4 @@ hse-core.workspace = true
 hse-video.workspace = true
 tracing.workspace = true
 image.workspace = true
+rayon.workspace = true

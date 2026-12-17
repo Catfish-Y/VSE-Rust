@@ -373,7 +373,7 @@ pub fn crop_rotate(img: &[u8], w: usize, h: usize, quad: &[Pt; 4]) -> Option<(Ve
     Some((out, width, height))
 }
 
-/// DB `_CropRotate` **彩色版**（v0.3.0 主路径）：
+/// DB `_CropRotate` 彩色版（主路径）：
 /// 四点框透视矫正为水平矩形裁剪图，保留 RGB 三通道。
 /// 输入 RGB HWC (w, h)；退化框返回 None。
 pub fn crop_rotate_rgb(img: &[u8], w: usize, h: usize, quad: &[Pt; 4]) -> Option<(Vec<u8>, usize, usize)> {

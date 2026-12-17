@@ -33,8 +33,7 @@ use crate::{dict, geom, imgops};
 //   tiny   0.2 / 0.4  / 1.4 / 3000 / DetResizeForTest=null
 //   small  0.2 / 0.45 / 1.4 / 3000 / null
 //   medium 0.2 / 0.45 / 1.4 / 3000 / null
-// 而 bcebos/VSE 旧版 small 为 0.3 / 0.6 / 1.5 / 1000 / resize_long=960，
-// 且其 rec 字典长度 18385 ≠ ModelScope 版 18710 —— onnx 与 yml 必须同源。
+// 禁止与 bcebos/VSE small 混搭：其 rec 字典长度 18385 ≠ ModelScope 版 18710。
 const DET_MIN_SIZE: f64 = 3.0;
 const REC_IMG_H: usize = 48;
 const REC_IMG_W: usize = 320;
@@ -223,7 +222,7 @@ pub fn det_resize_dims_capped_px(src_w: u32, src_h: u32, resize_long: Option<u32
     cap_dims(w, h, max_pixels, if resize_long.is_some() { 128 } else { 32 })
 }
 
-/// det 输入方案（N3 修复）：先等比缩放，再右/下 pad 到 32 倍数。
+/// det 输入方案：先等比缩放，再右/下 pad 到 32 倍数。
 // 含 f64 的 visible 比例，不能 derive Eq（f64 无 Eq 实现）。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DetResizePlan {
@@ -249,17 +248,10 @@ impl DetResizePlan {
 
 fn ceil32(v: u32) -> u32 { (v.saturating_add(31) / 32 * 32).max(32) }
 
-/// 字幕条带专用 det 尺寸策略（v0.2.0 引入，N3 修复）：
-/// 按短边（条带高度）等比放大到 short_side（只放大不缩小），
-/// **再右/下 pad 到 32 倍数**（PaddleOCR `resize+pad` 语义）。
-///
-/// 旧实现把宽、高各自独立 round 到 32 倍数 = 双轴拉伸：
-/// 720x60 → 736x64（宽 +2.2%、高 +6.7%），纵横比失真导致 det 框坐标偏差、边缘字易切边。
-/// 现在 720x60 → content 720x60 + pad 到 736x64，画面本身严格等比，pad 区不参与检测。
-///
-/// 960x80 → 短边 48 时不放大（80≥48）→ content 960x80，dims 960x96，仅 9.2 万像素；
-/// 对比模型默认策略的数百万像素快约两个数量级，
-/// 且文字高度与 rec 的 48px 训练尺度匹配，精度不降反升。
+/// 字幕条带专用 det 尺寸策略：按短边等比放大到 short_side（只放大不缩小），
+/// 再右/下 pad 到 32 倍数（PaddleOCR resize+pad 语义）。
+/// 等比保证框坐标不失真；短边尺度与 rec 的 48px 训练尺度匹配，
+/// 也避免模型默认策略把细长条带放大到数百万像素。
 pub fn det_resize_plan(src_w: u32, src_h: u32, short_side: u32, max_pixels: usize) -> DetResizePlan {
     let (w, h) = (src_w.max(1), src_h.max(1));
     let short = w.min(h) as f64;
@@ -340,9 +332,8 @@ pub fn box_score_fast(pred: &[f32], w: usize, h: usize, quad: &[geom::Pt; 4]) ->
 
 /// DB 后处理：概率图 → 文本框列表（四点，源图坐标系，已 clip）。
 /// `pred` 为模型输出概率图 (ph, pw)；src_w/src_h 为原图尺寸。
-/// `visible` = 有效内容占 det 输入的比例 `(cw/rw, ch/rh)`（N3 修复）。
-/// 无 pad 时传 (1.0, 1.0)。pad 区在概率图上被屏蔽，且框坐标按有效比例映射，
-/// 避免右/下 padding 造成坐标偏移或贴边假框。
+/// `visible` = 有效内容占 det 输入的比例 `(cw/rw, ch/rh)`，无 pad 时传 (1.0, 1.0)。
+/// pad 区在概率图上被屏蔽，框坐标按有效比例映射，避免 padding 造成坐标偏移或贴边假框。
 pub fn db_postprocess(
     pred: &[f32],
     pw: usize,
@@ -405,31 +396,10 @@ pub fn db_postprocess(
     out
 }
 
-/// 文本框阅读顺序排序：**先聚行，再行内按 x**（BUG-02 修复）。
-///
-/// 旧实现用 `sort_by` + 成对容差比较器：
-/// ```text
-/// tol = max(h_a, h_b) * 0.5;
-/// if |cy_a - cy_b| > tol { 比 y } else { 比 x }
-/// ```
-/// 这个比较器**不满足传递性**，而 `sort_by` 要求全序。已验证的环反例
-/// （三个 40×20 框，左上角坐标；中心 = (x+20, y+10)，tol = 20×0.5 = 10）：
-///   A: (40, 0)  → cx=60, cy=10
-///   B: (0, 12)  → cx=20, cy=22
-///   C: (20, 2)  → cx=40, cy=12
-///   A vs B：|10-22|=12 > 10 → 比 y → **A < B**
-///   B vs C：|22-12|=10 ≤ 10 → 比 x → 20 < 40 → **B < C**
-///   C vs A：|12-10|=2  ≤ 10 → 比 x → 40 < 60 → **C < A**
-/// 即 A < B < C < A，一个三元环。
-/// Rust 的 sort 遇到非传递比较器不 panic，而是产出**不确定顺序**，
-/// 表现为同一行文字碎片被排成「后半句 + 前半句」
-/// （用户实测：「当数字浪潮遇见千年营造智慧」→「千年营造智慧 当数字浪潮遇见」）。
-///
-/// 现在改为两阶段确定性算法：
-/// 1. 按中心 y 升序遍历，用「与当前行**首框**中心 y 的差 ≤ 行高半数」聚行
-///    （锚定首框而非两两比较，杜绝链式漂移）；
-/// 2. 行内按中心 x 升序（x 相同按 y，再按原始下标保证稳定）。
-/// 结果是全序、可复现，且同行碎片的 y 抖动不再影响顺序。
+/// 文本框阅读顺序：先聚行，再行内按 x。
+/// 两阶段确定性算法：按中心 y 升序，以「与当前行首框中心 y 的差 ≤ 行高半数」聚行
+/// （锚定首框，避免两两比较的链式漂移与非全序）；行内按中心 x 升序，
+/// x 相同按 y、再按原始下标保证稳定。同行碎片的 y 抖动不影响顺序。
 pub fn sort_boxes_reading_order(boxes: &mut [([geom::Pt; 4], f64)]) {
     if boxes.len() < 2 { return; }
     let center = |q: &[geom::Pt; 4]| -> geom::Pt {
@@ -525,8 +495,7 @@ fn create_session(model_path: &Path, cfg: &OnnxConfig) -> Result<(Session, bool)
 
     #[cfg(feature = "directml")]
     if want_gpu {
-        // v0.3.0：按 GPU 名称解析 DXGI 序号（名称比序号稳定），
-        // 名称缺失/失配时回退 gpu_id，再回退首个非软件适配器。
+        // 按 GPU 名称解析 DXGI 序号；缺失/失配时回退 gpu_id、再回退首个非软件适配器。
         let (device_id, device_name) = crate::gpu::resolve_device_id(cfg.gpu_id, cfg.gpu_name.as_deref());
         let dml = ort::execution_providers::DirectMLExecutionProvider::default()
             .with_device_id(device_id);
@@ -655,8 +624,7 @@ impl OnnxRecognizer {
         }
     }
 
-    /// det：**彩色**条带 → 文本框（源图坐标，阅读顺序）。
-    /// v0.3.0：输入由灰度改为 RGB HWC，真彩色更贴合 PP-OCRv6 训练分布。
+    /// det：彩色条带（RGB HWC，贴合 PP-OCRv6 训练分布）→ 文本框（源图坐标，阅读顺序）。
     /// `params` / `plan` 供低置信度重试传入更宽松参数与更大输入。
     fn detect_with(
         &mut self,
@@ -668,7 +636,7 @@ impl OnnxRecognizer {
     ) -> Result<Vec<([geom::Pt; 4], f64)>> {
         let (cw, ch) = plan.content;
         let (rw, rh) = plan.dims;
-        // N3 修复：先等比缩放到 content，再右/下补零到 32 倍数（不双轴拉伸）
+        // 等比缩放到 content，再右/下补零到 32 倍数（不双轴拉伸）
         let resized = imgops::resize_hwc(rgb, w, h, 3, cw as usize, ch as usize);
         let padded = imgops::pad_hwc(&resized, cw as usize, ch as usize, 3, rw as usize, rh as usize);
         let input = imgops::det_normalize_chw(&padded, rw as usize, rh as usize);
@@ -811,8 +779,7 @@ impl Recognizer for OnnxRecognizer {
                 "onnx 引擎仅支持逐条带（1x1）模式，请保持 grid.enabled=false（runtime=onnx 时流水线自动设置）".into(),
             ));
         }
-        // v0.3.0：保留真彩色（此前 to_luma8 丢弃颜色信息）。
-        // 灰度 PNG 输入时 to_rgb8 会三通道复制，行为与旧版等价，向后兼容。
+        // 保留真彩色；灰度 PNG 输入时 to_rgb8 三通道复制，向后兼容。
         let img = image::load_from_memory(image_png)
             .map_err(|e| HseError::Image(format!("条带 PNG 解码失败: {e}")))?
             .to_rgb8();
@@ -948,15 +915,14 @@ mod tests {
         assert_eq!(h % 32, 0);
         // 全帧尺寸不放大（短边 1080 ≥ 48），但 pad 后 1920x1088=209 万像素超上限
         // → 解析式等比回缩 + 迭代微调，结果只需满足 32 倍数与像素上限
-        // （N3 引入解析式后不再固定为某个具体尺寸）。onnx 档实际只喂字幕条带，
-        // 此分支仅防误用全帧时爆内存。
+        // onnx 档只喂字幕条带，此分支仅防误用全帧时爆内存。
         let (w2, h2) = det_resize_strip(1920, 1080, 48, 1_500_000);
         assert_eq!(w2 % 32, 0);
         assert_eq!(h2 % 32, 0);
         assert!((w2 as usize) * (h2 as usize) <= 1_500_000);
     }
 
-    /// N3 回归：等比缩放 + 右/下 pad，画面纵横比严格保持（不再是双轴拉伸）。
+    /// 等比缩放 + 右/下 pad，画面纵横比严格保持。
     #[test]
     fn det_resize_plan_keeps_aspect_ratio() {
         let p = det_resize_plan(720, 60, 48, 1_500_000);
@@ -967,7 +933,7 @@ mod tests {
         assert_eq!(p.dims.1 % 32, 0);
         assert!(p.visible.0 > 0.0 && p.visible.0 <= 1.0);
         assert!(p.visible.1 > 0.0 && p.visible.1 <= 1.0);
-        // 关键：content 与源图同纵横比（旧实现 736/64=11.5，≠ 720/60=12）
+        // content 与源图同纵横比
         assert_eq!(p.content.0 as f64 / p.content.1 as f64, 720.0 / 60.0);
         assert!((p.dims.0 as f64 / p.dims.1 as f64 - 12.0).abs() > 0.1, "pad 区不参与画面");
 
@@ -979,7 +945,7 @@ mod tests {
         assert_eq!(q.content.0 as f64 / q.content.1 as f64, 24.0);
     }
 
-    /// N3 回归：像素上限按 pad 后输入校验，且回缩仍是等比。
+    /// 像素上限按 pad 后输入校验，且回缩仍是等比。
     #[test]
     fn det_resize_plan_cap_converges_equally() {
         let q = det_resize_plan(1920, 1080, 48, 1_500_000);
@@ -997,7 +963,7 @@ mod tests {
         assert_eq!(det_resize_plan(0, 0, 48, 0).dims, (64, 64));
     }
 
-    /// N3 回归：pad 区不产框，且有效区框坐标按 visible 正确映射。
+    /// pad 区不产框，有效区框坐标按 visible 正确映射。
     #[test]
     fn db_postprocess_padding_ignored_and_scaled() {
         let (pw, ph) = (40, 20);
@@ -1024,7 +990,7 @@ mod tests {
             "含 pad 时有效区应映射到更宽的源坐标范围");
     }
 
-    /// N3 回归：pad_hwc 只在右/下补零，内容逐字节不变。
+    /// pad_hwc 只在右/下补零，内容逐字节不变。
     #[test]
     fn pad_hwc_only_right_and_bottom() {
         let src: Vec<u8> = (0..(2 * 2 * 3)).map(|i| (i + 1) as u8).collect();
@@ -1065,10 +1031,8 @@ mod tests {
         assert_eq!(boxes[2].0[0], (0.0, 30.0));
     }
 
-    /// BUG-02 回归①：旧比较器在此输入上构成 A<B<C<A 三元环
-    /// （见函数文档的推导）。新算法必须对**任意输入排列**给出同一结果。
-    /// 三者 cy = 10/22/12：按 y 升序 A(10) → C(12) → B(22)；
-    /// C 与行首 A 差 2 ≤ tol 10 → 同行；B 与 A 差 12 > 10 → 另起一行。
+    /// 非全序比较器会构成 A<B<C<A 三元环；新算法对任意输入排列结果一致。
+    /// A(10) → C(12) 同行，B(22) 另起一行。
     /// 故顺序 = 行1 按 x [C(cx40), A(cx60)] + 行2 [B(cx20)]。
     #[test]
     fn reading_order_non_transitive_counterexample() {
@@ -1088,9 +1052,7 @@ mod tests {
         }
     }
 
-    /// BUG-02 回归②：同一行文字被 det 切成多个碎片，各碎片 y 有轻微抖动
-    /// （抗锯齿/描边导致外接框高度不一）。必须严格按 x 从左到右，
-    /// 不能出现「后半句 + 前半句」。
+    /// 同一行碎片 y 有轻微抖动时仍严格按 x 从左到右，不出现倒序。
     #[test]
     fn reading_order_same_line_fragments_with_y_jitter() {
         // 「当数字浪潮遇见」+「千年营造智慧」被切成 4 段，y 抖动 ±3
@@ -1105,7 +1067,7 @@ mod tests {
         assert_eq!(xs, vec![0.0, 100.0, 200.0, 300.0]);
     }
 
-    /// BUG-02 回归③：多行 + 行内乱序 + 行间 y 接近，验证不跨行串序。
+    /// 多行 + 行内乱序 + 行间 y 接近，验证不跨行串序。
     #[test]
     fn reading_order_multi_line_stable() {
         let mut boxes = vec![
@@ -1199,7 +1161,7 @@ mod integration {
             .expect("引擎构建失败：检查 ORT_DYLIB_PATH / HSE_ONNX_MODEL_DIR");
 
         // 720x60 **彩色**深底，中央画两条亮色横带（模拟两行字幕笔画区域）。
-        // v0.3.0：冒烟图改为彩色，与 M1→M2→M4 真实链路一致。
+        // 彩色冒烟图，与 M1→M2→M4 真实链路一致。
         let (w, h) = (720usize, 60usize);
         let mut img = image::RgbImage::from_pixel(w as u32, h as u32, image::Rgb([28u8, 32, 40]));
         for y in 10..22 {

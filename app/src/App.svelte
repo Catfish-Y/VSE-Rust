@@ -10,7 +10,7 @@
   import { loadSettings, toSettingsArg } from "./lib/settings.js";
 
   // 与 tauri.conf.json / Cargo.toml 的版本号保持同步
-  const APP_VERSION = "0.3.1";
+  const APP_VERSION = "0.4.0";
   // 与 scripts/build-ffmpeg.sh 的容器白名单对应；文件选择框与拖放共用同一份校验
   const VIDEO_EXTS = [
     "mp4", "m4v", "mov", "mkv", "webm", "avi", "flv", "ts",
@@ -153,7 +153,7 @@
         mmprojPath: runtime === "llama-server" && mmprojPath ? mmprojPath : null,
         onnxModelDir: runtime === "onnx" && onnxModelDir ? onnxModelDir : null,
         onnxTier: runtime === "onnx" ? onnxTier : null,
-        settings: runtime === "onnx" ? toSettingsArg(settings) : null,
+        settings: toSettingsArg(settings),
       });
       taskId = id;
       // 立即拉一次状态，避免首个事件到达前界面空白

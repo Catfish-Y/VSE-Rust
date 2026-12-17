@@ -1,13 +1,17 @@
-//! M0→M6 编排状态机：断点续跑、软字幕短路、无字幕告警、异常降级。
+//! M0→M6 编排状态机：内存/调试双模式、断点续跑、软字幕短路、无字幕告警、异常降级。
+//! 默认内存模式：图像中间产物与日志不落盘，仅保留 manifest 等小 JSON；
+//! 调试模式（artifacts.mode=debug / --debug / GUI 开关）：全量落盘便于排查。
 
+use std::collections::HashMap;
 use std::path::Path;
 
 use hse_core::config::{Config, Roi};
-use hse_core::contract::{FinalSubtitles, GridSet, RecognitionResult, StripSet, VideoMeta};
+use hse_core::contract::{FinalSubtitles, FrameRecord, GridSet, RecognitionResult, StripSet, VideoMeta};
 use hse_core::error::{HseError, Result};
 use hse_core::manifest::{Manifest, Stage};
 use hse_core::timeutil;
 use hse_core::workdir::WorkDir;
+use image::{GrayImage, RgbImage};
 
 pub fn run(cfg: &Config, wd: &WorkDir) -> Result<String> {
     // runtime=onnx：OCR 逐条带识别，强制关闭网格拼图（已确认决策）。
@@ -26,37 +30,24 @@ pub fn run(cfg: &Config, wd: &WorkDir) -> Result<String> {
         }
     }
     let cfg = &cfg;
+    let debug = cfg.debug_mode();
 
     let video = Path::new(&cfg.video);
     let task_id = format!("hse-{}", timeutil::now_iso8601().replace([':', '-'], "").replace('T', "-").replace('Z', ""));
     let mut mf = Manifest::load_or_create(&wd.manifest(), &task_id, &cfg.video)?;
 
-    // 配置指纹：检测/条带参数影响 M1+，识别/网格/后处理参数影响 M3+。
-    // v0.2.0 扩展覆盖精度相关参数，防止改参数后续跑复用旧缓存。
-    // v0.3.0 加 imgsrc 版本标记：图像链路由二值掩码改为彩色原帧，
-    // 旧工作目录的 cleared_text_images 是掩码、无 source_frames，
-    // 必须强制重跑 M1+，否则会把掩码当原帧喂给 OCR（静默劣化）。
-    //
-    // rgb-v4（BUG-01/04/06/07 修复）：
-    //   · ROI 色度对齐 + crop exact=1 + 显式 scale 目标 → 落盘图像不再斜切/错位；
-    //   · 探测帧换算分母改用实际宽度 → 窄视频 ROI 位置修正；
-    //   · bg_fps 去掉下限 clamp → 长视频背景模型覆盖全片。
-    // rgb-v5（次要问题 N1/N2/N5 修复）：
-    //   · 水印判定改为「带外前景为主」+ 抑制只作用于字幕带外行 → 首尾字不再被抹；
-    //   · 帧时间戳契约显式化 + 帧数自洽告警（CFR 网格）。
-    // v4 及更早工作目录里的 source_frames/strips/grids 均为旧启发式产物，
-    // 必须整链重跑，不能复用（否则 OCR 仍在读边缘被抹/带条纹的图）。
+    // 配置指纹：检测/条带参数影响 M1+/M2+，识别/网格/后处理参数影响 M3+。
+    // imgsrc=rgb-v5 标识当前图像链路（彩色原帧 + 前景加权去重）；旧工作目录
+    // 缺 source_frames 或含旧启发式产物，必须重跑 M1+。
     let det_hash = format!(
         "imgsrc=rgb-v5;roi={:?};sfps={};pad={};minh={};pw={}",
         cfg.detection.roi, cfg.detection.search_fps, cfg.detection.roi_padding,
         cfg.detection.min_band_height, cfg.detection.probe_frame_width,
     );
-    // BUG-05：strip.fps 不再参与时间轴计算（采样间隔改由 frames.json 实测推导），
-    // 从指纹里移除，避免用户调它却触发无意义的 M2+ 重跑。
-    // fg-masked-v5（N4 修复）：compose_grid 不再用边缘像素延展填充小帧，
-    // 条带图像内容变化，旧 strips/grids 必须重跑。
+    // 识别密度影响条带切片方式，纳入 strip_hash。
     let strip_hash = format!(
-        "dedup=fg-masked-v5;timing=measured-v1;ph={};ssim={};cells={};mw={};mf={}",
+        "dedup=fg-masked-v5;timing=measured-v1;density={};ph={};ssim={};cells={};mw={};mf={}",
+        cfg.recognition.ocr_density,
         cfg.strip.phash_threshold, cfg.strip.ssim_threshold,
         cfg.strip.cells_per_row, cfg.strip.max_ocr_image_width, cfg.strip.max_frames_per_strip,
     );
@@ -72,19 +63,23 @@ pub fn run(cfg: &Config, wd: &WorkDir) -> Result<String> {
         cfg.recognition.onnx.retry_low_confidence,
         cfg.post.merge_similarity, cfg.post.min_gap_s, cfg.post.normalize_punctuation,
     );
-    if mf.check_config_hash(&hash, &det_hash, &strip_hash)? {
+    let hash_changed = mf.check_config_hash(&hash, &det_hash, &strip_hash)?;
+    if hash_changed {
         mf.warn("配置变化，已重置受影响阶段的缓存重新执行")?;
     }
 
-    // BUG-04：ROI 候选的坐标换算依赖 M0 探测帧的实际宽度。
-    // check_config_hash 的 detect_hash 只重置 M1–M6，**不重置 M0**，
-    // 于是旧工作目录里的 roi_candidates.json 仍是按错误分母算出的错位候选。
-    // 这里在指纹版本推进时显式失效 M0，让候选与元数据一并重算。
-    //
-    // 仅对**已有**工作目录生效：全新任务的 manifest 里 M0 本就是 pending，
-    // 无需重置，也不该给用户抛一条无意义的告警。
-    // N1~N5 修复均不改变 M0 的探测帧与 ROI 候选，故预检版本保持 rgb-v4：
-    // 已有 v4 目录跳过 M0、只重跑 M1+；更早的目录仍由上面的分支失效 M0。
+    // 内存模式不保留中间图像：未完成或配置变化时强制从 M1 重跑（保留 M0 小 JSON）。
+    if !debug {
+        let mid_done = [Stage::M1, Stage::M2, Stage::M3, Stage::M4, Stage::M5]
+            .iter()
+            .any(|s| mf.is_done(*s));
+        if mid_done && (hash_changed || !mf.is_done(Stage::M6)) {
+            mf.invalidate_from(Stage::M1);
+            mf.warn("内存模式不保留中间图像，已重置 M1–M6 重新提取")?;
+        }
+    }
+
+    // detect_hash 失配只重置 M1–M6，不含 M0。预检版本推进时显式失效 M0。
     const PREFLIGHT_VER: &str = "rgb-v4";
     if mf.preflight_ver.is_none() && mf.is_done(Stage::M0) {
         mf.invalidate_from(Stage::M0);
@@ -102,15 +97,19 @@ pub fn run(cfg: &Config, wd: &WorkDir) -> Result<String> {
         mf.start(Stage::M0)?;
         let m = hse_video::probe_video(video).map_err(|e| { let _ = mf.fail(Stage::M0, &e.to_string()); e })?;
         wd.save_json(&wd.video_meta(), &m)?;
-        // 探测帧 + ROI 候选
-        let probes = hse_video::decode::extract_probe_frames_sized(
-            video, m.duration, 16, cfg.detection.probe_frame_width, &wd.probe_frames(),
-            Some((m.width, m.height)),
-        ).map_err(|e| { let _ = mf.fail(Stage::M0, &e.to_string()); e })?;
-        let gray: Vec<_> = probes.iter().map(|(_, g, _)| g.clone()).collect();
-        // BUG-04 修复：换算分母用**探测帧实际宽度**，不是配置值。
-        // 视频宽 < probe_frame_width 时抽帧「只缩不涨」，实际宽就是视频宽；
-        // 旧实现用配置值作分母得到 scale<1，把候选带 y/height 反向压缩。
+        // 探测帧 + ROI 候选：调试模式落盘 PNG，内存模式只保留灰度图
+        let gray: Vec<GrayImage> = if debug {
+            let probes = hse_video::decode::extract_probe_frames_sized(
+                video, m.duration, 16, cfg.detection.probe_frame_width, &wd.probe_frames(),
+                Some((m.width, m.height)),
+            ).map_err(|e| { let _ = mf.fail(Stage::M0, &e.to_string()); e })?;
+            probes.into_iter().map(|(_, g, _)| g).collect()
+        } else {
+            hse_video::decode::extract_probe_frames_gray(
+                video, m.duration, 16, cfg.detection.probe_frame_width, Some((m.width, m.height)),
+            ).map_err(|e| { let _ = mf.fail(Stage::M0, &e.to_string()); e })?
+        };
+        // 换算分母取探测帧实际宽度：视频较窄时抽帧只缩不涨，用配置值会反向压缩候选。
         let probe_w = hse_video::decode::probe_frame_width(m.width, cfg.detection.probe_frame_width);
         let scale = m.width as f64 / probe_w as f64;
         let min_h_probe = (cfg.detection.min_band_height as f64 / scale).ceil().max(2.0) as u32;
@@ -123,7 +122,7 @@ pub fn run(cfg: &Config, wd: &WorkDir) -> Result<String> {
                 width: m.width,
                 height: ((r.height as f64 * scale) as u32).max(1),
             }.pad(cfg.detection.roi_padding, m.width, m.height);
-            // BUG-01/07：候选 ROI 统一色度对齐，落盘值即 ffmpeg 实际裁剪值
+            // 候选 ROI 统一色度对齐，落盘值即 ffmpeg 实际裁剪值
             raw.clamp_to(m.width, m.height)?.align_chroma()
         }).collect();
         wd.save_json(&wd.preflight().join("roi_candidates.json"), &scaled)?;
@@ -133,12 +132,12 @@ pub fn run(cfg: &Config, wd: &WorkDir) -> Result<String> {
 
     // 软字幕短路（FR-M0-01）
     if meta.has_soft_sub {
-        let out_srt = wd.output().join("subtitles.srt");
-        // BUG-03：用真实 ffmpeg 流序号，不能写死 0 ——
-        // 若首条 subtitle 是 PGS/DVD 图形字幕，`-map 0:s:0` 会命中它，
-        // `-c:s srt` 无法转换，导出失败或产出空 SRT。
+        let out_srt = wd.output().join(format!("{}.srt", hse_output::output_stem(&cfg.video)));
+        // 使用真实 ffmpeg 流序号：首条 subtitle 可能是 PGS/DVD 图形字幕，
+        // 写死 0 会让 `-c:s srt` 命中图形轨而失败。
         let idx = meta.subtitle_streams.first().map(|s| s.index).unwrap_or(0);
         hse_video::export_soft_sub(video, idx, &out_srt)?;
+        mf.outputs = vec![wd.relative(&out_srt)];
         for s in [Stage::M1, Stage::M2, Stage::M3, Stage::M4, Stage::M5, Stage::M6] {
             mf.skip(s, "软字幕直接导出")?;
         }
@@ -146,11 +145,15 @@ pub fn run(cfg: &Config, wd: &WorkDir) -> Result<String> {
         return Ok(format!("检测到软字幕轨，已直接导出: {}", out_srt.display()));
     }
 
-    // 磁盘预检（FR-ERR-08）
-    wd.check_disk_space(meta.duration, cfg.detection.search_fps)?;
+    // 磁盘预检（FR-ERR-08）：仅调试模式会落盘大量图像，内存模式跳过体积估算。
+    if debug {
+        wd.check_disk_space(meta.duration, cfg.detection.search_fps)?;
+    }
 
-    // ---- M1 检测 ----
-    let frames = if mf.is_done(Stage::M1) && wd.frames_json().is_file() {
+    // ---- M1 检测 + M2 条带（流式衔接，内存模式不落盘图像） ----
+    let mut strips_opt: Option<StripSet> = None;
+    let mut strip_images: Option<HashMap<String, RgbImage>> = None;
+    let frames: Vec<FrameRecord> = if mf.is_done(Stage::M1) && wd.frames_json().is_file() {
         wd.load_json(&wd.frames_json())?
     } else {
         mf.start(Stage::M1)?;
@@ -161,52 +164,86 @@ pub fn run(cfg: &Config, wd: &WorkDir) -> Result<String> {
                 // 无候选带：空 SRT + 告警（FR-ERR-03）
                 mf.warn("no_subtitle_detected: 未定位到字幕带")?;
                 let empty = FinalSubtitles { video: cfg.video.clone(), language: cfg.output.language.clone(), subtitles: vec![] };
-                hse_output::write_outputs(&empty, &cfg.output.formats, &cfg.output.encoding, wd)?;
+                let outs = hse_output::write_outputs(&empty, &cfg.output.formats, &cfg.output.encoding, wd)
+                    .map_err(|e| { let _ = mf.fail(Stage::M6, &e.to_string()); e })?;
+                mf.outputs = outs.clone();
                 for s in [Stage::M1, Stage::M2, Stage::M3, Stage::M4, Stage::M5] { mf.skip(s, "无字幕带")?; }
-                mf.finish(Stage::M6, "output/subtitles.srt")?;
+                mf.finish(Stage::M6, &outs.join(", "))?;
                 mf.complete()?;
                 return Ok("告警: 未检测到字幕带，已输出空 SRT".into());
             }
         };
-        // VSF 外挂（FR-M1-01）：配置了且可用则走 VSF，失败降级 native（FR-ERR-02）
-        let out = run_detection(video, &meta, roi, cfg, wd, &mut mf)?;
+        let mut builder = hse_strip::StripBuilder::new(
+            &cfg.strip,
+            1.0 / cfg.detection.search_fps,
+            &cfg.recognition.ocr_density,
+        );
+        let out = run_detection_stream(video, &meta, roi, cfg, wd, debug, &mut mf, |rec, rgb, mask| {
+            builder.push(rec, rgb, mask)
+        })
+        .map_err(|e| { let _ = mf.fail(Stage::M1, &e.to_string()); e })?;
         for w in &out.warnings { mf.warn(w.clone())?; }
         if out.frames.iter().all(|f| !f.has_subtitle) {
             mf.warn("no_subtitle_detected: ROI 内无字幕帧")?;
             let empty = FinalSubtitles { video: cfg.video.clone(), language: cfg.output.language.clone(), subtitles: vec![] };
-            hse_output::write_outputs(&empty, &cfg.output.formats, &cfg.output.encoding, wd)?;
+            let outs = hse_output::write_outputs(&empty, &cfg.output.formats, &cfg.output.encoding, wd)
+                .map_err(|e| { let _ = mf.fail(Stage::M6, &e.to_string()); e })?;
+            mf.outputs = outs.clone();
             for s in [Stage::M2, Stage::M3, Stage::M4, Stage::M5] { mf.skip(s, "无字幕帧")?; }
             mf.finish(Stage::M1, "detection/frames.json")?;
-            mf.finish(Stage::M6, "output/subtitles.srt")?;
+            mf.finish(Stage::M6, &outs.join(", "))?;
             mf.complete()?;
             return Ok("告警: ROI 内未检测到字幕，已输出空 SRT".into());
         }
+        let frames = out.frames;
         mf.finish(Stage::M1, "detection/frames.json")?;
-        out.frames
-    };
 
-    // ---- M2 条带 ----
-    let strips: StripSet = if mf.is_done(Stage::M2) && wd.strips_json().is_file() {
-        wd.load_json(&wd.strips_json())?
-    } else {
         mf.start(Stage::M2)?;
-        // v0.3.0：原帧目录（彩色，送 OCR）+ 掩码目录（仅前景加权去重）
-        let (set, stats) = hse_strip::build_strips(
-            &frames, &wd.source_frames(), &wd.cleared_images(), &cfg.strip, wd,
-            |p| { let _ = mf.set_progress(Stage::M2, p); },
-        ).map_err(|e| { let _ = mf.fail(Stage::M2, &e.to_string()); e })?;
+        let (set, imgs, stats) = builder
+            .finish(wd, debug)
+            .map_err(|e| { let _ = mf.fail(Stage::M2, &e.to_string()); e })?;
         tracing::info!(dedup_ratio = 1.0 - stats.kept_frames as f64 / stats.input_frames.max(1) as f64, "去重统计");
         mf.finish(Stage::M2, "strips/strips.json")?;
-        set
+        strips_opt = Some(set);
+        strip_images = Some(imgs);
+        frames
+    };
+
+    // ---- M2 条带（调试模式续跑：从磁盘原帧重建） ----
+    let strips: StripSet = match strips_opt {
+        Some(s) => s,
+        None => {
+            if mf.is_done(Stage::M2) && wd.strips_json().is_file() {
+                wd.load_json(&wd.strips_json())?
+            } else {
+                mf.start(Stage::M2)?;
+                let (set, stats) = hse_strip::build_strips_with_density(
+                    &frames, &wd.source_frames(), &wd.cleared_images(), &cfg.strip,
+                    &cfg.recognition.ocr_density, wd,
+                    |p| { let _ = mf.set_progress(Stage::M2, p); },
+                ).map_err(|e| { let _ = mf.fail(Stage::M2, &e.to_string()); e })?;
+                tracing::info!(dedup_ratio = 1.0 - stats.kept_frames as f64 / stats.input_frames.max(1) as f64, "去重统计");
+                mf.finish(Stage::M2, "strips/strips.json")?;
+                set
+            }
+        }
     };
 
     // ---- M3 网格 ----
+    let mut grid_images: Option<HashMap<String, RgbImage>> = None;
     let grids: GridSet = if mf.is_done(Stage::M3) && wd.grids_json().is_file() {
         wd.load_json(&wd.grids_json())?
     } else {
         mf.start(Stage::M3)?;
-        let set = hse_grid::pack_grids(&strips, &wd.root, &cfg.grid, wd)
-            .map_err(|e| { let _ = mf.fail(Stage::M3, &e.to_string()); e })?;
+        let set = if let Some(imgs) = &strip_images {
+            let (g, gis) = hse_grid::pack_grids_with_images(&strips, imgs, &cfg.grid, wd, debug)
+                .map_err(|e| { let _ = mf.fail(Stage::M3, &e.to_string()); e })?;
+            grid_images = Some(gis);
+            g
+        } else {
+            hse_grid::pack_grids(&strips, &wd.root, &cfg.grid, wd)
+                .map_err(|e| { let _ = mf.fail(Stage::M3, &e.to_string()); e })?
+        };
         mf.finish(Stage::M3, "grids/grids.json")?;
         set
     };
@@ -216,12 +253,21 @@ pub fn run(cfg: &Config, wd: &WorkDir) -> Result<String> {
         wd.load_json(&wd.results_json())?
     } else {
         mf.start(Stage::M4)?;
-        let mut engine = hse_recognize::build_recognizer(&cfg.recognition, &wd.logs())
+        let log_dir = if debug { Some(wd.logs()) } else { None };
+        let mut engine = hse_recognize::build_recognizer(&cfg.recognition, log_dir.as_deref())
             .map_err(|e| { let _ = mf.fail(Stage::M4, &e.to_string()); e })?;
-        let result = hse_recognize::recognize_grids(
-            &grids, &cfg.recognition, wd, engine.recognizer.as_mut(),
-            |p| { let _ = mf.set_progress(Stage::M4, p); },
-        ).map_err(|e| { let _ = mf.fail(Stage::M4, &e.to_string()); e })?;
+        let res = if let Some(gis) = &grid_images {
+            hse_recognize::recognize_grids_with_images(
+                &grids, gis, &cfg.recognition, wd, engine.recognizer.as_mut(),
+                |p| { let _ = mf.set_progress(Stage::M4, p); },
+            )
+        } else {
+            hse_recognize::recognize_grids(
+                &grids, &cfg.recognition, wd, engine.recognizer.as_mut(),
+                |p| { let _ = mf.set_progress(Stage::M4, p); },
+            )
+        };
+        let result = res.map_err(|e| { let _ = mf.fail(Stage::M4, &e.to_string()); e })?;
         let review = result.items.iter().filter(|i| i.review_required).count();
         if review > 0 { mf.warn(format!("{review} 条字幕标记 review_required"))?; }
         mf.finish(Stage::M4, "recognition/results.json")?;
@@ -243,6 +289,7 @@ pub fn run(cfg: &Config, wd: &WorkDir) -> Result<String> {
     mf.start(Stage::M6)?;
     let outputs = hse_output::write_outputs(&final_subs, &cfg.output.formats, &cfg.output.encoding, wd)
         .map_err(|e| { let _ = mf.fail(Stage::M6, &e.to_string()); e })?;
+    mf.outputs = outputs.clone();
     mf.finish(Stage::M6, &outputs.join(", "))?;
     if final_subs.subtitles.is_empty() {
         mf.warn("最终字幕为空")?;
@@ -252,12 +299,8 @@ pub fn run(cfg: &Config, wd: &WorkDir) -> Result<String> {
 }
 
 /// ROI 决策：用户配置 > M0 候选第一名。
-///
-/// BUG-01/07：两条来源都必须经 `align_chroma()` —— 用户手选框（GUI 拖拽 /
-/// CLI 配置）与旧工作目录里的候选都可能是奇数坐标/尺寸。虽然 decode 侧
-/// 已用 `crop ... exact=1` 保证名义值==实际输出，但对齐到偶数仍是必要的：
-/// ① 与 yuv420p 色度平面天然对齐，避免半像素色度偏移（BUG-07）；
-/// ② 让 roi.json 记录的值与任何 ffmpeg 版本下的裁剪结果都一致。
+/// 两条来源都经 `align_chroma()`：与 yuv420p 色度平面对齐，
+/// 也让 roi.json 的值与任何 ffmpeg 版本下的裁剪结果一致。
 fn resolve_roi(cfg: &Config, meta: &VideoMeta, wd: &WorkDir) -> Result<Option<Roi>> {
     if let Some(r) = cfg.detection.roi {
         return Ok(r.clamp_to(meta.width, meta.height).and_then(|c| c.align_chroma()));
@@ -265,7 +308,7 @@ fn resolve_roi(cfg: &Config, meta: &VideoMeta, wd: &WorkDir) -> Result<Option<Ro
     let cand_path = wd.preflight().join("roi_candidates.json");
     if cand_path.is_file() {
         let cands: Vec<Roi> = wd.load_json(&cand_path)?;
-        // 旧缓存里的候选可能未对齐（v0.3.0 及更早），此处兜底再对齐一次
+        // 旧缓存候选可能未对齐，兜底再对齐一次
         return Ok(cands.into_iter().next()
             .and_then(|c| c.clamp_to(meta.width, meta.height))
             .and_then(|c| c.align_chroma()));
@@ -273,24 +316,25 @@ fn resolve_roi(cfg: &Config, meta: &VideoMeta, wd: &WorkDir) -> Result<Option<Ro
     Ok(None)
 }
 
-/// M1 检测：VSF 优先（若配置且存在），失败降级 native（FR-ERR-02）。
-/// 注意：VSF 输出目录结构与 native 不同，当前版本 VSF 路径仅做调用封装与日志，
-/// 产物解析待 M-B2 补齐；为保证下游可用，VSF 失败或缺失时一律走 native。
-fn run_detection(
+/// M1 检测：VSF 优先（仅调试模式执行，产物解析未实现），失败降级 native（FR-ERR-02）。
+fn run_detection_stream(
     video: &Path,
     meta: &VideoMeta,
     roi: Roi,
     cfg: &Config,
     wd: &WorkDir,
+    debug: bool,
     mf: &mut Manifest,
+    on_frame: impl FnMut(&FrameRecord, RgbImage, GrayImage) -> Result<()>,
 ) -> Result<hse_detect::DetectionOutput> {
     if cfg.detection.engine == "vsf" {
-        if let Some(vsf) = &cfg.detection.vsf_path {
+        if !debug {
+            mf.warn("内存模式跳过 VSF（产物解析未实现且避免落盘），使用 native")?;
+        } else if let Some(vsf) = &cfg.detection.vsf_path {
             if Path::new(vsf).is_file() {
                 match run_vsf(video, roi, cfg, wd, vsf) {
                     Ok(()) => {
-                        // TODO(M-B2): 解析 VSF RGBImages/cleared_text_images 产物为 frames.json。
-                        // 当前版本先降级 native 保证流程闭环，VSF 结果仅作对照留存。
+                        // TODO(M-B2): 解析 VSF 产物为 frames.json；当前仅留对照，走 native。
                         mf.warn("VSF 调用成功，但产物解析未实现（M-B2），本次使用 native 结果")?;
                     }
                     Err(e) => {
@@ -303,12 +347,12 @@ fn run_detection(
             }
         }
     }
-    hse_detect::detect_native(video, meta, roi, &cfg.detection, wd, |p| {
+    hse_detect::detect_native_stream(video, meta, roi, &cfg.detection, wd, debug, on_frame, |p| {
         let _ = mf.set_progress(Stage::M1, p);
     })
 }
 
-/// VideoSubFinder 命令行封装（FR-M1-01，参数见设计文档 §10.2）。
+/// VideoSubFinder 命令行封装（FR-M1-01，仅调试模式调用）。
 fn run_vsf(video: &Path, roi: Roi, cfg: &Config, wd: &WorkDir, vsf: &str) -> Result<()> {
     let out_dir = wd.detection().join("vsf");
     std::fs::create_dir_all(&out_dir)?;

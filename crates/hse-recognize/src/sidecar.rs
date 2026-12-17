@@ -13,12 +13,13 @@ pub struct Sidecar {
     port: u16,
     bin: PathBuf,
     args: Vec<String>,
-    log_path: PathBuf,
+    log_path: Option<PathBuf>,
 }
 
 impl Sidecar {
     /// 拉起 llama-server 并等待 /health 就绪（最长 120s，模型加载需数秒）。
-    pub fn start(cfg: &RecognitionConfig, log_dir: &Path) -> Result<Self> {
+    /// `log_dir` 为 None 时不落盘 sidecar 日志。
+    pub fn start(cfg: &RecognitionConfig, log_dir: Option<&Path>) -> Result<Self> {
         let bin = cfg.server_bin.as_deref().unwrap_or("llama-server");
         let model = cfg.model_path.as_deref()
             .ok_or_else(|| HseError::ConfigInvalid("llama-server 需要 model_path".into()))?;
@@ -33,9 +34,14 @@ impl Sidecar {
             args.push("--mmproj".into());
             args.push(mm.clone());
         }
-        std::fs::create_dir_all(log_dir)?;
-        let log_path = log_dir.join("llama-server.log");
-        let child = spawn(bin, &args, &log_path)?;
+        let log_path = match log_dir {
+            Some(dir) => {
+                std::fs::create_dir_all(dir)?;
+                Some(dir.join("llama-server.log"))
+            }
+            None => None,
+        };
+        let child = spawn(bin, &args, log_path.as_deref())?;
         let mut sc = Self { child, port, bin: PathBuf::from(bin), args, log_path };
         sc.wait_healthy(Duration::from_secs(120))?;
         Ok(sc)
@@ -59,12 +65,12 @@ impl Sidecar {
             if let Some(status) = self.child.try_wait()? {
                 if restarts >= 2 {
                     return Err(HseError::ServiceUnavailable(format!(
-                        "llama-server 反复退出（{status}），详见 {}", self.log_path.display()
+                        "llama-server 反复退出（{status}）{}", self.log_hint()
                     )));
                 }
                 restarts += 1;
                 tracing::warn!(restarts, "llama-server 退出，自动重启");
-                self.child = spawn(self.bin.to_str().unwrap_or("llama-server"), &self.args, &self.log_path)?;
+                self.child = spawn(self.bin.to_str().unwrap_or("llama-server"), &self.args, self.log_path.as_deref())?;
             }
             if let Ok(resp) = client.get(self.health_url()).send() {
                 if resp.status().is_success() {
@@ -75,8 +81,15 @@ impl Sidecar {
             std::thread::sleep(Duration::from_millis(500));
         }
         Err(HseError::ServiceUnavailable(format!(
-            "llama-server 健康检查超时（{}s），详见 {}", timeout.as_secs(), self.log_path.display()
+            "llama-server 健康检查超时（{}s）{}", timeout.as_secs(), self.log_hint()
         )))
+    }
+
+    fn log_hint(&self) -> String {
+        self.log_path
+            .as_ref()
+            .map(|p| format!("，详见 {}", p.display()))
+            .unwrap_or_default()
     }
 }
 
@@ -87,15 +100,20 @@ impl Drop for Sidecar {
     }
 }
 
-fn spawn(bin: &str, args: &[String], log_path: &Path) -> Result<Child> {
-    let log = std::fs::OpenOptions::new().create(true).append(true).open(log_path)?;
-    let log2 = log.try_clone()?;
-    hse_core::proc::command_no_window(bin)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(log))
-        .stderr(Stdio::from(log2))
-        .spawn()
+fn spawn(bin: &str, args: &[String], log_path: Option<&Path>) -> Result<Child> {
+    let mut cmd = hse_core::proc::command_no_window(bin);
+    cmd.args(args).stdin(Stdio::null());
+    match log_path {
+        Some(p) => {
+            let log = std::fs::OpenOptions::new().create(true).append(true).open(p)?;
+            let log2 = log.try_clone()?;
+            cmd.stdout(Stdio::from(log)).stderr(Stdio::from(log2));
+        }
+        None => {
+            cmd.stdout(Stdio::null()).stderr(Stdio::null());
+        }
+    }
+    cmd.spawn()
         .map_err(|e| HseError::external("llama-server", format!("无法启动 {bin}: {e}")))
 }
 

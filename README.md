@@ -5,15 +5,25 @@
 ## 特性
 
 - **M0–M6 全流水线**：预检 → 字幕带检测 → 条带构建去重 → 网格编排 → 识别 → 后处理 → SRT/JSON；断点续跑（manifest 状态机 + 三级配置指纹防缓存错配）
-- **检测零模型**：自研时域中值背景建模 + 前景差分（纯 Rust + ffmpeg 抽帧），M0–M3 不加载任何 OCR/VLM 模型；软字幕轨直接导出短路
+- **默认内存模式**：图像中间产物与任务日志不落盘，只保留 manifest 等 KB 级 JSON；在设置中心「调试」开启调试模式（或 CLI `--debug`）后才写入全部中间 PNG 与 `run.log`。输出字幕按源视频名命名（`output/<视频名>.srt` / `.json`）
+- **识别密度三档**：`default`（去重后代表帧）｜`adaptive`（短闪/低置信句逐帧识别后择优合并）｜`dense`（每帧识别后按句聚合去重）
+- **检测零模型**：自研时域中值背景建模 + 前景差分（纯 Rust + ffmpeg 抽帧，M1 中值/差分/滤波 rayon 并行），M0–M3 不加载任何 OCR/VLM 模型；软字幕轨直接导出短路
 - **双引擎识别**（统一 `Recognizer` trait）：
   - **快速档 `onnx`**：PP-OCRv6 det+rec 本地推理，DB 后处理 / CTC 解码 / 几何变换全部纯 Rust（零 C 依赖）；**v0.2.0 起默认 DirectML GPU 加速**（NVIDIA/AMD/Intel 显卡均可，无 GPU 自动回退 CPU），字幕条带短边缩放策略 + 低置信度自动重试
   - **v0.3.0 识别质量修正**：OCR 输入改为**彩色原帧的字幕区域裁切**（此前误送前景二值掩码，丢失笔画与颜色信息）；M2 去重改为**前景区域加权**比对，掩码只用于加权、不再作为识别输入
   - **质量档 `llama-server` / `openai`**：GLM-OCR Q4 本地 sidecar 或外部 OpenAI 兼容 API，网格拼图识别
 - **三种形态**：CLI（`hse.exe`）、HTTP API（`hse-server.exe`，axum）、桌面 GUI（Tauri 2 + Svelte 5）
-- **桌面 GUI**：**支持把视频文件直接拖放到主界面选片**（Tauri 原生拖放事件，格式校验 + 拖放反馈，也可点击「选择视频」）+ 可播放预览（播放/暂停/逐帧/进度条跳转，暂停时框选字幕区域；WebView2 不支持的编码自动降级 ffmpeg 抽帧）+ **设置中心**（20 项精度/速度参数，含中文影响说明，单项/全部可恢复默认；**GPU 按显卡名称选择**，不再手填设备序号）+ 结果条目点击回跳预览核对
-- **v0.3.1 质量修复**：修正 ffmpeg crop 色度取偶导致的中间产物图像斜切/截断交换、OCR 阅读顺序不确定、时间轴采样间隔脱钩等 7 项缺陷，以及水印误抹字幕首尾字、det 输入双轴拉伸、网格假笔画等 5 项次要问题（详见排查报告）
+- **桌面 GUI**：**支持把视频文件直接拖放到主界面选片**（Tauri 原生拖放事件，格式校验 + 拖放反馈，也可点击「选择视频」）+ 可播放预览（播放/暂停/逐帧/进度条跳转，暂停时框选字幕区域；WebView2 不支持的编码自动降级 ffmpeg 抽帧）+ **设置中心**（22 项精度/速度/调试参数，含中文影响说明，单项/全部可恢复默认；**GPU 按显卡名称选择**，不再手填设备序号）+ 结果条目点击回跳预览核对
+- **v0.3.1 质量修复**：修正 ffmpeg crop 色度取偶导致的中间产物图像斜切/截断交换、OCR 阅读顺序不确定、时间轴采样间隔脱钩等 7 项缺陷，以及水印误抹字幕首尾字、det 输入双轴拉伸、网格假笔画等 5 项次要问题（详见提交 `6622fdd`）
+- **v0.4.0 效率与体验**：默认内存模式不再落盘中间图像与任务日志（设置中心「调试」或 `--debug` 可恢复全量落盘）；字幕按源视频名输出；M1 中值/差分/滤波 rayon 并行、GUI 预检抽帧并行、短字幕检出阈值优化；新增 `default / adaptive / dense` 三档识别密度
 - **许可干净**：ffmpeg 为**本仓库自建的精简 LGPL 构建**（按 HSE 实际调用做组件白名单，实测 **23.01MB**，原第三方全量包 265.62MB，缩减约 91%）；ONNX Runtime MIT；DirectML MIT；PP-OCRv6 Apache-2.0；GPLv2 的 VideoSubFinder 仅作可选外挂、不随包分发（见 `THIRD_PARTY_NOTICES.md`）
+
+## 文档索引
+
+- [技术路线](docs/Rust硬字幕提取工具-技术路线.md) — 目标、决策、里程碑、验收指标
+- [外部资产准备清单](docs/外部资产准备清单.md) — 资产下载与发布包布局
+- [未修复项与后续待办](docs/未修复项与后续待办.md) — 尚未闭环事项
+- [CI-Release 操作备忘](docs/CI-Release操作备忘.md) — workflow 逻辑与发布约束
 
 ## 仓库结构
 
@@ -31,7 +41,7 @@ crates/
   hse-api/        HTTP 服务（任务提交/状态/产物）
 app/              Tauri 2 桌面端（src-tauri 后端 + Svelte 前端）
 third_party/      外部资产占位目录（二进制/模型不入库，见各目录 README）
-docs/             技术路线、外部资产准备清单
+docs/             技术路线、资产清单、未修复项、CI-Release 备忘
 .github/workflows CI（测试门禁 + 一次编译出便携包与安装器）
                   Release（优先复用同 commit 的 CI 产物；无产物才回退完整构建）
                   FFmpeg（精简 LGPL 构建：交叉编译 → Windows 冒烟 → 独立 tag）
@@ -91,7 +101,7 @@ cd app; npx tauri build                         # 桌面端（NSIS）
 ## 使用
 
 ```powershell
-hse extract --video 视频.mp4                    # 默认配置提取 → work/output/subtitles.srt
+hse extract --video 视频.mp4                    # 默认内存模式 → work/output/视频.srt（--debug 保留中间文件与日志）
 hse init-config --video 视频.mp4                # 生成 config.json 模板后按需修改
 hse-server --port 8787                          # HTTP API
 ```

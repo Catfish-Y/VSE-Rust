@@ -3,4 +3,7 @@
 pub mod dedup;
 pub mod strips;
 
-pub use strips::{build_strips, load_strip_images, measured_sample_interval, StripBuildStats};
+pub use strips::{
+    build_strips, build_strips_with_density, load_strip_images, measured_sample_interval,
+    StripBuildStats, StripBuilder,
+};

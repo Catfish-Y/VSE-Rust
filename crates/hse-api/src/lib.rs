@@ -88,7 +88,7 @@ async fn extract(State(state): State<AppState>, Json(req): Json<ExtractRequest>)
         return err(StatusCode::BAD_REQUEST, e.code(), e.to_string());
     }
 
-    let wd = match hse_core::WorkDir::create(&workdir) {
+    let wd = match hse_core::WorkDir::create_mode(&workdir, cfg.debug_mode()) {
         Ok(w) => w,
         Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.code(), e.to_string()),
     };

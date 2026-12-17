@@ -70,14 +70,21 @@ async fn probe_video(video: String) -> Result<ProbeResult, String> {
         // 预览帧：彩色 RGB（JPEG 直接编码），宽 960
         let preview = hse_video::decode::seek_rgb_frame_sized(&path, (meta.duration * 0.3).min(5.0), 960, src_size)
             .map_err(err_str)?;
-        // ROI 候选：抽 8 帧灰度做时域差分
-        let mut frames = Vec::new();
-        for i in 0..8 {
-            let t = meta.duration * (i as f64) / 8.0;
-            if let Ok(f) = hse_video::decode::seek_gray_frame_sized(&path, t.min(meta.duration - 0.1).max(0.0), 960, src_size) {
-                frames.push(f);
+        // ROI 候选：并行抽 8 帧灰度做时域差分（每个 seek 独立 ffmpeg 子进程）
+        let mut slots: Vec<Option<image::GrayImage>> = (0..8).map(|_| None).collect();
+        let duration = meta.duration;
+        let p = path.as_path();
+        std::thread::scope(|s| {
+            for (i, slot) in slots.iter_mut().enumerate() {
+                s.spawn(move || {
+                    let t = (duration * (i as f64) / 8.0).min(duration - 0.1).max(0.0);
+                    if let Ok(f) = hse_video::decode::seek_gray_frame_sized(p, t, 960, src_size) {
+                        *slot = Some(f);
+                    }
+                });
             }
-        }
+        });
+        let frames: Vec<image::GrayImage> = slots.into_iter().flatten().collect();
         // BUG-04：换算分母用探测帧**实际宽度**（抽帧只缩不涨），
         // 否则窄视频（宽 <960）会得到 scale<1，把候选带反向压缩到错误位置。
         let probe_w = hse_video::decode::probe_frame_width(meta.width, 960);
@@ -128,6 +135,9 @@ pub struct SettingsArg {
     pub onnx_det_box_thresh: Option<f64>,
     pub onnx_retry_low_confidence: Option<bool>,
     pub review_confidence_threshold: Option<f64>,
+    // 识别密度与调试模式
+    pub ocr_density: Option<String>,
+    pub debug_mode: Option<bool>,
     // 检测
     pub search_fps: Option<f64>,
     pub roi_padding: Option<u32>,
@@ -198,8 +208,13 @@ async fn start_extract(
         if let Some(v) = s.merge_similarity { cfg.post.merge_similarity = v; }
         if let Some(v) = s.min_gap_s { cfg.post.min_gap_s = v; }
         if let Some(v) = s.normalize_punctuation { cfg.post.normalize_punctuation = v; }
+        if let Some(v) = s.ocr_density { cfg.recognition.ocr_density = v; }
+        if let Some(v) = s.debug_mode {
+            cfg.artifacts.mode = if v { "debug".into() } else { "memory".into() };
+        }
     }
     cfg.validate().map_err(err_str)?;
+    let debug = cfg.debug_mode();
 
     {
         let mut running = state.running.lock().map_err(err_str)?;
@@ -208,7 +223,7 @@ async fn start_extract(
         }
         *running += 1;
     }
-    let wd = match hse_core::WorkDir::create(&workdir) {
+    let wd = match hse_core::WorkDir::create_mode(&workdir, debug) {
         Ok(w) => w,
         Err(e) => {
             if let Ok(mut r) = state.running.lock() { *r = r.saturating_sub(1); }
@@ -217,7 +232,8 @@ async fn start_extract(
     };
     let _ = wd.save_json(&wd.config(), &cfg);
     state.tasks.lock().map_err(err_str)?.insert(task_id.clone(), workdir.clone());
-    hse_core::logging::init(&wd.logs(), false);
+    let log_dir = if debug { Some(wd.logs()) } else { None };
+    hse_core::logging::init(log_dir.as_deref(), false);
 
     let done_flag = Arc::new(AtomicBool::new(false));
 
@@ -311,6 +327,8 @@ fn default_settings() -> serde_json::Value {
         "onnxDetMaxPixels": cfg.recognition.onnx.det_max_pixels,
         "onnxRetryLowConfidence": cfg.recognition.onnx.retry_low_confidence,
         "reviewConfidenceThreshold": cfg.recognition.review_confidence_threshold,
+        "ocrDensity": cfg.recognition.ocr_density,
+        "debugMode": cfg.debug_mode(),
         "searchFps": cfg.detection.search_fps,
         "roiPadding": cfg.detection.roi_padding,
         "minBandHeight": cfg.detection.min_band_height,
@@ -333,14 +351,28 @@ async fn task_status(state: State<'_, TaskState>, task_id: String) -> Result<ser
 }
 
 /// 读取输出产物文本（仅 output/ 下单层文件名，防穿越）。
+/// `file` 为空时自动选取 output/ 下首个 .srt（输出文件按源视频名命名）。
 #[tauri::command]
-async fn read_output(state: State<'_, TaskState>, task_id: String, file: String) -> Result<String, String> {
-    if file.contains("..") || file.contains('/') || file.contains('\\') {
-        return Err("非法文件名".into());
-    }
+async fn read_output(state: State<'_, TaskState>, task_id: String, file: Option<String>) -> Result<String, String> {
     let workdir = state.tasks.lock().map_err(err_str)?.get(&task_id).cloned()
         .ok_or_else(|| format!("任务不存在: {task_id}"))?;
-    std::fs::read_to_string(workdir.join("output").join(&file)).map_err(err_str)
+    let out_dir = workdir.join("output");
+    let name = match file.filter(|s| !s.trim().is_empty()) {
+        Some(f) => f,
+        None => {
+            let mut names: Vec<String> = std::fs::read_dir(&out_dir).map_err(err_str)?
+                .filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| n.to_lowercase().ends_with(".srt"))
+                .collect();
+            names.sort();
+            names.into_iter().next().ok_or_else(|| "未找到字幕输出文件".to_string())?
+        }
+    };
+    if name.contains("..") || name.contains('/') || name.contains('\\') {
+        return Err("非法文件名".into());
+    }
+    std::fs::read_to_string(out_dir.join(&name)).map_err(err_str)
 }
 
 /// 在资源管理器中打开任务输出目录。

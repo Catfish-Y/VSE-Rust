@@ -91,12 +91,8 @@ pub fn probe_video(video: &Path) -> Result<VideoMeta> {
 
     // 文字字幕轨（排除 PGS/DVD 等图形字幕，它们不能直接转 SRT 文本）。
     //
-    // BUG-03 修复：index 必须是 **ffmpeg `-map 0:s:N` 语义下的序号**，
-    // 即「该流在所有 subtitle 流中的位次」，**包含被排除的图形字幕**。
-    // 旧实现在 filter 之后才 enumerate()，得到的是「文字字幕内部的位次」：
-    //   流布局 [0:v, 1:a, 2:s(PGS), 3:s(srt)] →
-    //   旧 index=0 → `-map 0:s:0` 命中 PGS → `-c:s srt` 转换失败/产出空文件。
-    // 现在先按 subtitle 顺序计位，再决定是否纳入列表，index 与 ffmpeg 一致。
+    // index 为 ffmpeg `-map 0:s:N` 的流序号：按所有 subtitle 流计位，
+    // 图形字幕占位但不入选，避免 map 到 PGS/DVD 轨导致导出失败。
     let subtitle_streams = pick_text_subtitles(&parsed.streams);
 
     Ok(VideoMeta {
@@ -112,9 +108,8 @@ pub fn probe_video(video: &Path) -> Result<VideoMeta> {
 
 /// 导出第 sub_index 条字幕轨为 SRT（等价 `ffmpeg -map 0:s:N`）。
 ///
-/// BUG-03：`sub_index` 是 **ffmpeg 的 subtitle 流序号**（含图形字幕在内
-/// 的第 N 条 subtitle 流），不是「文字字幕列表里的第 N 项」。
-/// 调用方应传 `VideoMeta.subtitle_streams[k].index`，而非字面 0。
+/// `sub_index` 是 ffmpeg 的 subtitle 流序号（含图形字幕），
+/// 不是「文字字幕列表里的第 N 项」。调用方传 `VideoMeta.subtitle_streams[k].index`。
 pub fn export_soft_sub(video: &Path, sub_index: usize, out_srt: &Path) -> Result<()> {
     if let Some(parent) = out_srt.parent() {
         std::fs::create_dir_all(parent)?;
@@ -133,8 +128,7 @@ pub fn export_soft_sub(video: &Path, sub_index: usize, out_srt: &Path) -> Result
     Ok(())
 }
 
-/// 从 ffprobe 的 streams 数组挑选文字字幕轨（BUG-03 的核心逻辑，
-/// 抽成纯函数以便单测覆盖各种流布局，无需真实视频）。
+/// 从 ffprobe 的 streams 数组挑选文字字幕轨（纯函数，便于单测覆盖各种流布局）。
 ///
 /// 返回的 `index` 与 `ffmpeg -map 0:s:N` 的 N 严格一致：
 /// 按 subtitle 流出现顺序计位，图形字幕**占位但不入选**。
@@ -180,8 +174,7 @@ mod tests {
         }
     }
 
-    /// BUG-03 回归：首条 subtitle 是 PGS 图形字幕时，
-    /// 文字字幕的 index 必须是 1（ffmpeg `-map 0:s:1`），不能是 0。
+    /// 首条 subtitle 是 PGS 图形字幕时，文字字幕 index 必须为 1，不能是 0。
     #[test]
     fn text_subtitle_index_counts_graphic_streams() {
         let streams = vec![

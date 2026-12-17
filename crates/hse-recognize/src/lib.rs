@@ -15,12 +15,14 @@ pub mod openai;
 pub mod prompt;
 pub mod sidecar;
 
+use std::collections::HashMap;
 use std::path::Path;
 
 use hse_core::config::RecognitionConfig;
 use hse_core::contract::{CellText, GridEntry, GridSet, RecognitionResult, RecognizedStrip};
 use hse_core::error::{HseError, Result};
 use hse_core::workdir::WorkDir;
+use image::RgbImage;
 
 /// 统一识别接口：输入网格图，输出逐格文本。
 pub trait Recognizer {
@@ -34,7 +36,8 @@ pub struct EngineHandle {
 }
 
 /// 按配置构建引擎。llama-server 模式会拉起常驻 sidecar 并保活至句柄释放。
-pub fn build_recognizer(cfg: &RecognitionConfig, log_dir: &Path) -> Result<EngineHandle> {
+/// `log_dir` 为 None 时不写 sidecar 日志（内存模式）。
+pub fn build_recognizer(cfg: &RecognitionConfig, log_dir: Option<&Path>) -> Result<EngineHandle> {
     match cfg.runtime.as_str() {
         "openai" => Ok(EngineHandle {
             recognizer: Box::new(openai::OpenAiClient::new(cfg, cfg.endpoint.clone())?),
@@ -62,14 +65,50 @@ pub fn recognize_grids(
     cfg: &RecognitionConfig,
     wd: &WorkDir,
     recognizer: &mut dyn Recognizer,
-    mut progress: impl FnMut(f64),
+    progress: impl FnMut(f64),
 ) -> Result<RecognitionResult> {
+    recognize_grids_impl(grids, cfg, wd, recognizer, progress, |grid| {
+        Ok(std::fs::read(wd.root.join(&grid.image))?)
+    })
+}
+
+/// 同 recognize_grids，但网格图从内存读取（内存模式不落盘网格 PNG）。
+pub fn recognize_grids_with_images(
+    grids: &GridSet,
+    images: &HashMap<String, RgbImage>,
+    cfg: &RecognitionConfig,
+    wd: &WorkDir,
+    recognizer: &mut dyn Recognizer,
+    progress: impl FnMut(f64),
+) -> Result<RecognitionResult> {
+    recognize_grids_impl(grids, cfg, wd, recognizer, progress, |grid| {
+        let img = images.get(&grid.grid_id)
+            .ok_or_else(|| HseError::Image(format!("网格图缺失: {}", grid.grid_id)))?;
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(img.clone())
+            .write_to(&mut cursor, image::ImageFormat::Png)
+            .map_err(|e| HseError::Image(format!("网格图编码失败 {}: {e}", grid.grid_id)))?;
+        Ok(cursor.into_inner())
+    })
+}
+
+fn recognize_grids_impl<F>(
+    grids: &GridSet,
+    cfg: &RecognitionConfig,
+    wd: &WorkDir,
+    recognizer: &mut dyn Recognizer,
+    mut progress: impl FnMut(f64),
+    load_png: F,
+) -> Result<RecognitionResult>
+where
+    F: Fn(&GridEntry) -> Result<Vec<u8>>,
+{
     let mut items: Vec<RecognizedStrip> = Vec::new();
     let mut fallback: Option<Box<dyn Recognizer>> = None;
     let total = grids.grids.len().max(1);
 
     for (gi, grid) in grids.grids.iter().enumerate() {
-        let png = std::fs::read(wd.root.join(&grid.image))?;
+        let png = load_png(grid)?;
         let mut last_err: Option<HseError> = None;
         let mut cells: Option<Vec<CellText>> = None;
         for attempt in 1..=3u32 {

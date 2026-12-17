@@ -22,11 +22,12 @@ impl TaskStore {
 
     pub fn spawn(&self, task_id: String, cfg: Config, wd: WorkDir) {
         let id = task_id.clone();
+        let log_dir = if cfg.debug_mode() { Some(wd.logs()) } else { None };
         let handle = std::thread::Builder::new()
             .name(format!("hse-task-{id}"))
             .stack_size(8 * 1024 * 1024)
             .spawn(move || {
-                hse_core::logging::init(&wd.logs(), false);
+                hse_core::logging::init(log_dir.as_deref(), false);
                 match hse_cli::run(&cfg, &wd) {
                     Ok(summary) => tracing::info!(task = %id, "{summary}"),
                     Err(e) => tracing::error!(task = %id, code = e.code(), "{e}"),

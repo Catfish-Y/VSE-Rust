@@ -6,4 +6,4 @@ pub mod imgproc;
 pub mod native;
 
 pub use band::{probe_band, RoiCandidate};
-pub use native::{detect_native, DetectionOutput};
+pub use native::{detect_native, detect_native_stream, DetectionOutput};

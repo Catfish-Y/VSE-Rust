@@ -1,10 +1,6 @@
-//! M2 条带构建：去重 → 分句 → 6 格/行排版 → strips.json（FR-M2-01~04）。
-//!
-//! v0.3.0：输入改为 **彩色原帧 ROI 图**（`detection/source_frames/`）+
-//! 同名前景掩码（`detection/cleared_text_images/`）。
-//! - 去重：前景加权 pHash/SSIM，背景纹理不干扰同句判定（阈值语义不变）；
-//! - 送 OCR：彩色原帧，保留笔画灰度/抗锯齿/字幕颜色。
-//! 此前两者都用二值掩码，是识别错误的主因。
+//! M2 条带构建：去重 → 分句 → 排版 → strips.json（FR-M2-01~04）。
+//! 输入为彩色原帧 ROI + 前景掩码：去重按前景加权 pHash/SSIM；
+//! 主路径支持流式构建（内存模式不落盘）与磁盘构建（调试模式/旧接口）。
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -17,17 +13,22 @@ use image::{GrayImage, RgbImage};
 
 use crate::dedup;
 
+/// 短闪判定阈值（秒）：短于该值的句子在 adaptive 模式下逐帧识别。
+const SHORT_FLASH_S: f64 = 0.5;
+/// 单句最多保留的逐帧图像数（dense 模式内存上限）。
+const MAX_SPLIT_FRAMES: usize = 64;
+
 pub struct StripBuildStats {
     pub input_frames: usize,
     pub kept_frames: usize,
     pub sentences: usize,
 }
 
-/// 句内保留的代表帧（彩色原帧，直送 OCR）。
+/// 句内保留的代表帧（时间戳 + 彩色原帧）。
 struct Sentence {
     start_t: f64,
     end_t: f64,
-    frames: Vec<RgbImage>,
+    frames: Vec<(f64, RgbImage)>,
     watermark: bool,
 }
 
@@ -37,37 +38,226 @@ struct DedupView {
     mask: GrayImage,
 }
 
-/// M2 主入口。`source_dir` = 彩色原帧目录，`mask_dir` = 前景掩码目录。
-/// 掩码缺失时（旧工作目录/异常）退化为全图去重，仅告警不失败。
+/// 流式条带构建器：M1 每产出一帧有字幕的彩色原帧就 `push` 一帧，
+/// 句结束时在 `finish` 统一排版、落盘 strips.json 并返回内存条带图。
+pub struct StripBuilder<'a> {
+    cfg: &'a StripConfig,
+    density: &'a str,
+    sample_interval: f64,
+    sentences: Vec<Sentence>,
+    cur: Option<Sentence>,
+    last_kept: Option<DedupView>,
+    last_kept_hash: u64,
+    last_kept_t: f64,
+    kept_count: usize,
+    input_frames: usize,
+}
+
+impl<'a> StripBuilder<'a> {
+    pub fn new(cfg: &'a StripConfig, sample_interval: f64, density: &'a str) -> Self {
+        let density = match density {
+            "adaptive" | "dense" => density,
+            _ => "default",
+        };
+        Self {
+            cfg,
+            density,
+            sample_interval: sample_interval.max(1e-6),
+            sentences: Vec::new(),
+            cur: None,
+            last_kept: None,
+            last_kept_hash: 0,
+            last_kept_t: 0.0,
+            kept_count: 0,
+            input_frames: 0,
+        }
+    }
+
+    /// 输入一帧字幕帧（彩色原帧 + 前景掩码）。非字幕帧直接忽略。
+    pub fn push(&mut self, rec: &FrameRecord, rgb: RgbImage, mask: GrayImage) -> Result<()> {
+        if !rec.has_subtitle {
+            return Ok(());
+        }
+        self.input_frames += 1;
+        let rgb = downscale_rgb(rgb, self.cfg.max_ocr_image_width);
+        let gray = hse_video::rgb_to_gray(&rgb);
+        let mask = if mask.dimensions() == rgb.dimensions() {
+            mask
+        } else {
+            align_mask(&mask, rgb.width(), rgb.height())
+        };
+
+        let gap_break = self.last_kept.is_some()
+            && (rec.t - self.last_kept_t) > self.sample_interval * 2.0;
+        let cur_hash = dedup::phash_masked(&gray, &mask);
+        let same = !gap_break
+            && self
+                .last_kept
+                .as_ref()
+                .map(|prev| {
+                    dedup::is_same_subtitle_masked(
+                        self.last_kept_hash, cur_hash, &prev.gray, &gray, &prev.mask, &mask,
+                        self.cfg.phash_threshold, self.cfg.ssim_threshold,
+                    )
+                })
+                .unwrap_or(false);
+
+        if same {
+            if let Some(s) = self.cur.as_mut() {
+                s.end_t = rec.t;
+                let dur = s.end_t - s.start_t + self.sample_interval;
+                match self.density {
+                    "dense" => {
+                        if s.frames.len() < MAX_SPLIT_FRAMES {
+                            s.frames.push((rec.t, rgb));
+                        }
+                    }
+                    "adaptive" => {
+                        if dur >= SHORT_FLASH_S {
+                            s.frames.truncate(1);
+                        } else if s.frames.len() < MAX_SPLIT_FRAMES {
+                            s.frames.push((rec.t, rgb));
+                        }
+                    }
+                    _ => {
+                        if (s.frames.len() as u32) < self.cfg.max_frames_per_strip.max(1) {
+                            s.frames.push((rec.t, rgb));
+                        }
+                    }
+                }
+            }
+        } else {
+            if let Some(s) = self.cur.take() {
+                self.sentences.push(s);
+            }
+            self.cur = Some(Sentence {
+                start_t: rec.t,
+                end_t: rec.t,
+                frames: vec![(rec.t, rgb)],
+                watermark: rec.watermark_overlap,
+            });
+            self.last_kept = Some(DedupView { gray, mask });
+            self.last_kept_hash = cur_hash;
+            self.kept_count += 1;
+        }
+        self.last_kept_t = rec.t;
+        Ok(())
+    }
+
+    /// 完成构建：排版条带、保存 strips.json；`save_pngs` 为 true 时同时保存条带 PNG。
+    pub fn finish(
+        mut self,
+        wd: &WorkDir,
+        save_pngs: bool,
+    ) -> Result<(StripSet, HashMap<String, RgbImage>, StripBuildStats)> {
+        if let Some(s) = self.cur.take() {
+            self.sentences.push(s);
+        }
+        let mut strips = Vec::new();
+        let mut images: HashMap<String, RgbImage> = HashMap::new();
+        let total_sentences = self.sentences.len();
+
+        for (idx, s) in self.sentences.into_iter().enumerate() {
+            let seq = idx + 1;
+            let sentence_id = format!("s{seq:04}");
+            let duration = s.end_t - s.start_t + self.sample_interval;
+            let short_flash = duration < SHORT_FLASH_S;
+            let split = self.density == "dense"
+                || (self.density == "adaptive" && short_flash && s.frames.len() > 1);
+
+            if split {
+                for (k, (ft, img)) in s.frames.iter().enumerate() {
+                    let sid = format!("{sentence_id}.{k:02}");
+                    let (canvas, rows, cols) =
+                        compose_grid(std::slice::from_ref(img), self.cfg.cells_per_row);
+                    let name = format!("strip_{seq:04}_{k:02}.png");
+                    if save_pngs {
+                        canvas.save(wd.strips().join(&name))
+                            .map_err(|e| HseError::Image(format!("条带保存失败: {e}")))?;
+                    }
+                    images.insert(sid.clone(), canvas);
+                    strips.push(StripEntry {
+                        strip_id: sid,
+                        image: if save_pngs { format!("strips/{name}") } else { format!("mem://{name}") },
+                        t: round3(*ft),
+                        end_t: round3(*ft + self.sample_interval),
+                        frame_count: 1,
+                        rows,
+                        cols,
+                        watermark_overlap: s.watermark,
+                        short_flash,
+                        confidence_hint: None,
+                        group: Some(sentence_id.clone()),
+                    });
+                }
+            } else {
+                let frame_count = s.frames.len() as u32;
+                let imgs: Vec<RgbImage> = s.frames.into_iter().map(|(_, i)| i).collect();
+                let (canvas, rows, cols) = compose_grid(&imgs, self.cfg.cells_per_row);
+                let name = format!("strip_{seq:04}.png");
+                if save_pngs {
+                    canvas.save(wd.strips().join(&name))
+                        .map_err(|e| HseError::Image(format!("条带保存失败: {e}")))?;
+                }
+                images.insert(sentence_id.clone(), canvas);
+                strips.push(StripEntry {
+                    strip_id: sentence_id.clone(),
+                    image: if save_pngs { format!("strips/{name}") } else { format!("mem://{name}") },
+                    t: round3(s.start_t),
+                    end_t: round3(s.end_t + self.sample_interval),
+                    frame_count,
+                    rows,
+                    cols,
+                    watermark_overlap: s.watermark,
+                    short_flash,
+                    confidence_hint: None,
+                    group: None,
+                });
+            }
+        }
+
+        let set = StripSet { strips };
+        wd.save_json(&wd.strips_json(), &set)?;
+        let stats = StripBuildStats {
+            input_frames: self.input_frames,
+            kept_frames: self.kept_count,
+            sentences: total_sentences,
+        };
+        tracing::info!(input = stats.input_frames, kept = stats.kept_frames, sentences = stats.sentences, "M2 条带构建完成");
+        Ok((set, images, stats))
+    }
+}
+
+/// M2 主入口（磁盘输入，默认密度）：读彩色原帧与同名掩码。
 pub fn build_strips(
     frames: &[FrameRecord],
     source_dir: &Path,
     mask_dir: &Path,
     cfg: &StripConfig,
     wd: &WorkDir,
+    progress: impl FnMut(f64),
+) -> Result<(StripSet, StripBuildStats)> {
+    build_strips_with_density(frames, source_dir, mask_dir, cfg, "default", wd, progress)
+}
+
+/// 同 build_strips，可指定识别密度模式（磁盘输入路径，用于调试模式续跑）。
+pub fn build_strips_with_density(
+    frames: &[FrameRecord],
+    source_dir: &Path,
+    mask_dir: &Path,
+    cfg: &StripConfig,
+    density: &str,
+    wd: &WorkDir,
     mut progress: impl FnMut(f64),
 ) -> Result<(StripSet, StripBuildStats)> {
-    // BUG-05 修复：采样间隔必须来自 **M1 实际采样率**，不能用 cfg.fps。
-    //
-    // M1 用 detection.search_fps（默认 3）抽帧，M2 却用 strip.fps（默认 2）
-    // 推导间隔 0.5s，两处脱钩导致：
-    //   · 断句阈值 sample_interval*2 = 1.0s（应为 0.667s）→ 字幕消失近 1s
-    //     仍被当作同句，两句被错误合并；
-    //   · end_t 补 sample_interval = 0.5s（应为 0.333s）→ 每条字幕尾巴
-    //     多挂 0.167s，与下一条重叠后被 M5 单调化推挤，时间轴整体漂移。
-    //
-    // 现在从 frames.json 的时间戳实测推导（相邻帧最小正间隔的中位数），
-    // 与真实抽帧率严格一致；frames 不足时回退 cfg.fps。
     let sample_interval = measured_sample_interval(frames).unwrap_or(1.0 / cfg.fps);
-    let mut sentences: Vec<Sentence> = Vec::new();
-    let mut cur: Option<Sentence> = None;
-    let mut last_kept: Option<DedupView> = None;
-    let mut last_kept_hash = 0u64; // 缓存代表帧 phash，句内不重算
-    let mut last_kept_t = 0.0f64;
-    let mut kept_count = 0usize;
-    let mut mask_missing = 0usize;
-    let sub_frames: Vec<&FrameRecord> = frames.iter().filter(|f| f.has_subtitle && f.image.is_some()).collect();
+    let mut builder = StripBuilder::new(cfg, sample_interval, density);
+    let sub_frames: Vec<&FrameRecord> = frames
+        .iter()
+        .filter(|f| f.has_subtitle && f.image.is_some())
+        .collect();
     let total = sub_frames.len().max(1);
+    let mut mask_missing = 0usize;
 
     for (i, fr) in sub_frames.iter().enumerate() {
         let name = fr.image.as_ref().unwrap();
@@ -75,96 +265,32 @@ pub fn build_strips(
         let rgb = image::open(&path)
             .map_err(|e| HseError::Image(format!("原帧读取失败 {}: {e}", path.display())))?
             .to_rgb8();
-        // 缩放到 max_ocr_image_width（保纵横比）；掩码同步缩放保持对齐
-        let rgb = downscale_rgb(rgb, cfg.max_ocr_image_width);
-        let gray = hse_video::rgb_to_gray(&rgb);
-
         let mask_path = mask_dir.join(name);
         let mask = match image::open(&mask_path) {
-            Ok(m) => {
-                let m = m.to_luma8();
-                if m.dimensions() == rgb.dimensions() { m } else { align_mask(&m, rgb.width(), rgb.height()) }
-            }
+            Ok(m) => m.to_luma8(),
             Err(_) => {
-                // 掩码缺失：全 255 掩码 → 加权退化为全图统计（行为等价旧版）
                 mask_missing += 1;
                 GrayImage::from_pixel(rgb.width(), rgb.height(), image::Luma([255]))
             }
         };
-
-        // 字幕消失（空白间隔 > 2 个采样周期）强制断句，即使画面相同（FR-M2-02）
-        let gap_break = last_kept.is_some() && (fr.t - last_kept_t) > sample_interval * 2.0;
-        let cur_hash = dedup::phash_masked(&gray, &mask); // 每帧只算一次
-        let same = !gap_break && last_kept.as_ref().map(|prev| {
-            dedup::is_same_subtitle_masked(
-                last_kept_hash, cur_hash, &prev.gray, &gray, &prev.mask, &mask,
-                cfg.phash_threshold, cfg.ssim_threshold,
-            )
-        }).unwrap_or(false);
-
-        if same {
-            if let Some(s) = cur.as_mut() {
-                s.end_t = fr.t;
-                // 代表帧上限：超限只延长时间轴，不再往条带里塞帧。
-                // onnx 档强制 1（流水线设置），避免多帧文字混入同一条字幕。
-                if (s.frames.len() as u32) < cfg.max_frames_per_strip.max(1) {
-                    s.frames.push(rgb.clone());
-                }
-            }
-        } else {
-            // 新句：结束旧句
-            if let Some(s) = cur.take() { sentences.push(s); }
-            cur = Some(Sentence { start_t: fr.t, end_t: fr.t, frames: vec![rgb.clone()], watermark: fr.watermark_overlap });
-            last_kept = Some(DedupView { gray, mask });
-            last_kept_hash = cur_hash;
-            kept_count += 1;
+        builder.push(fr, rgb, mask)?;
+        if i % 20 == 0 {
+            progress(i as f64 / total as f64);
         }
-        last_kept_t = fr.t;
-        if i % 20 == 0 { progress(i as f64 / total as f64); }
     }
-    if let Some(s) = cur.take() { sentences.push(s); }
     if mask_missing > 0 {
         tracing::warn!(count = mask_missing, "前景掩码缺失，已退化为全图去重（建议重跑 M1）");
     }
-
-    // 排版 + 落盘
-    let mut strips = Vec::with_capacity(sentences.len());
-    for (idx, s) in sentences.iter().enumerate() {
-        let strip_id = format!("s{:04}", idx + 1);
-        let (canvas, rows, cols) = compose_grid(&s.frames, cfg.cells_per_row);
-        let name = format!("strip_{:04}.png", idx + 1);
-        canvas.save(wd.strips().join(&name))
-            .map_err(|e| HseError::Image(format!("条带保存失败: {e}")))?;
-        let duration = s.end_t - s.start_t + sample_interval;
-        strips.push(StripEntry {
-            strip_id,
-            image: format!("strips/{name}"),
-            t: round3(s.start_t),
-            end_t: round3(s.end_t + sample_interval),
-            frame_count: s.frames.len() as u32,
-            rows,
-            cols,
-            watermark_overlap: s.watermark,
-            short_flash: duration < 0.5,
-            confidence_hint: None,
-        });
-    }
-    let set = StripSet { strips };
-    wd.save_json(&wd.strips_json(), &set)?;
+    let (set, _imgs, stats) = builder.finish(wd, true)?;
     progress(1.0);
-
-    let stats = StripBuildStats { input_frames: sub_frames.len(), kept_frames: kept_count, sentences: sentences.len() };
-    tracing::info!(input = stats.input_frames, kept = stats.kept_frames, sentences = stats.sentences, "M2 条带构建完成");
     Ok((set, stats))
 }
 
 fn round3(v: f64) -> f64 { (v * 1000.0).round() / 1000.0 }
 
-/// 从 M1 帧记录实测采样间隔（BUG-05）。
-///
-/// 取**全部相邻帧**（不只字幕帧）时间差的中位数：字幕帧之间有空白间隔，
-/// 只用字幕帧会把间隔高估。中位数对个别丢帧/时间戳抖动稳健。
-/// 帧数不足 2 或间隔非正时返回 None，由调用方回退配置值。
+/// 从 M1 帧记录实测采样间隔：取全部相邻帧（不只字幕帧）正间隔的中位数，
+/// 避免字幕间空白把间隔高估，对个别丢帧/抖动稳健。
+/// 帧数不足或间隔非正返回 None，由调用方回退配置值。
 pub fn measured_sample_interval(frames: &[FrameRecord]) -> Option<f64> {
     if frames.len() < 2 { return None; }
     let mut gaps: Vec<f64> = frames.windows(2)
@@ -190,14 +316,8 @@ fn align_mask(mask: &GrayImage, w: u32, h: u32) -> GrayImage {
 }
 
 /// 按 cells_per_row 排版，格间 4px 分隔；统一格尺寸 = 最大帧尺寸。
-///
-/// v0.3.0：画布底色改为**中性灰 128**（此前为白 255）。
-/// 原帧是自然画面，白底会在格子边缘制造高对比假边界，可能被 det 误检为文字框；
-/// 中性灰与多数画面亮度接近，边界对比最弱。
-///
-/// N4 修复：小帧右侧/下侧不足部分**保持中性灰**，不再用该帧边缘像素延展。
-/// 边缘延展会把最后一列像素复制成竖条纹，VLM 档多帧混排时容易被识别成假笔画
-/// （onnx 档单帧不受影响）。现在格内只有真实帧内容 + 同色填充，无伪造纹理。
+/// 画布底色中性灰 128：与自然画面亮度接近，避免白底在格边制造假边界。
+/// 小帧不足部分保持底色，不延展边缘像素（否则竖条纹会被 VLM 误当笔画）。
 fn compose_grid(frames: &[RgbImage], cells_per_row: u32) -> (RgbImage, u32, u32) {
     let cols = cells_per_row.max(1).min(frames.len() as u32).max(1);
     let rows = ((frames.len() as u32) + cols - 1) / cols;
@@ -212,8 +332,7 @@ fn compose_grid(frames: &[RgbImage], cells_per_row: u32) -> (RgbImage, u32, u32)
         let c = i as u32 % cols;
         let ox = gap + c * (cw + gap);
         let oy = gap + r * (ch + gap);
-        // N4：左上对齐逐像素拷贝真实内容；右侧/下侧留画布底色（中性灰），
-        // 不做任何边缘像素延展，杜绝复制竖条纹形成的假笔画。
+        // 左上对齐拷贝真实内容；右侧/下侧留底色，不延展边缘像素。
         for y in 0..f.height() {
             for x in 0..f.width() {
                 canvas.put_pixel(ox + x, oy + y, *f.get_pixel(x, y));
@@ -268,8 +387,7 @@ mod tests {
         assert_eq!(downscale_rgb(small, 960).dimensions(), (320, 40));
     }
 
-    /// N4 回归：不同尺寸帧混排时，不足部分必须是中性灰，不能复制边缘像素
-    /// 形成竖条纹（VLM 档会把条纹误当笔画）。
+    /// 不同尺寸帧混排时，不足部分为中性灰而非复制边缘像素形成的竖条纹。
     #[test]
     fn grid_undersized_frame_padded_with_gray() {
         let big = RgbImage::from_pixel(60, 20, image::Rgb([10, 20, 30]));
@@ -292,8 +410,7 @@ mod tests {
         assert_eq!(canvas.get_pixel(0, 0).0, [128, 128, 128]);
     }
 
-    /// BUG-05 回归：采样间隔取自 frames 实测（3fps → 0.333s），
-    /// 不受 strip.fps（2fps → 0.5s）影响。
+    /// 采样间隔取自 frames 实测（3fps → 0.333s），不受 strip.fps 影响。
     #[test]
     fn sample_interval_from_frames_not_cfg() {
         let mk = |i: u64, t: f64| FrameRecord {
@@ -305,7 +422,7 @@ mod tests {
             .iter().map(|&i| mk(i, i as f64 / 3.0)).collect();
         let si = measured_sample_interval(&frames).unwrap();
         assert!((si - 1.0 / 3.0).abs() < 1e-9, "si={si}");
-        // 断句阈值应为 0.667s 而非旧实现的 1.0s
+        // 断句阈值 = 2×0.333 = 0.667s
         assert!((si * 2.0 - 2.0 / 3.0).abs() < 1e-9);
         assert!(si * 2.0 < 1.0);
         // 帧数不足 → None（调用方回退 cfg.fps）
@@ -324,5 +441,38 @@ mod tests {
         assert!(up.pixels().all(|p| p.0[0] == 0 || p.0[0] == 255), "最近邻应保持二值");
         assert_eq!(up.get_pixel(12, 4).0[0], 255);
         assert_eq!(up.get_pixel(2, 4).0[0], 0);
+    }
+
+    /// adaptive：短句保留多帧并逐帧拆条带（同一 group）；默认模式只留 1 帧。
+    #[test]
+    fn adaptive_splits_short_sentences() {
+        let dir = std::env::temp_dir().join(format!("hse_strip_mode_{}", std::process::id()));
+        let wd = WorkDir::create(&dir).unwrap();
+        let cfg = StripConfig { max_frames_per_strip: 1, ..Default::default() };
+        let mkrec = |i: u64, t: f64| FrameRecord {
+            frame_index: i, t, has_subtitle: true, watermark_overlap: false,
+            image: None, fg_ratio: 0.05,
+        };
+        let img = || RgbImage::from_pixel(40, 20, image::Rgb([200, 200, 200]));
+        let mask = || GrayImage::from_pixel(40, 20, image::Luma([255]));
+
+        let mut b = StripBuilder::new(&cfg, 0.2, "adaptive");
+        b.push(&mkrec(0, 0.0), img(), mask()).unwrap();
+        b.push(&mkrec(1, 0.2), img(), mask()).unwrap();
+        let (set, imgs, stats) = b.finish(&wd, false).unwrap();
+        assert_eq!(stats.sentences, 1);
+        assert_eq!(set.strips.len(), 2);
+        assert_eq!(set.strips[0].group.as_deref(), Some("s0001"));
+        assert_eq!(set.strips[1].group.as_deref(), Some("s0001"));
+        assert!(imgs.contains_key("s0001.00"));
+        assert!(imgs.contains_key("s0001.01"));
+
+        let mut b2 = StripBuilder::new(&cfg, 0.2, "default");
+        b2.push(&mkrec(0, 0.0), img(), mask()).unwrap();
+        b2.push(&mkrec(1, 0.2), img(), mask()).unwrap();
+        let (set2, _, _) = b2.finish(&wd, false).unwrap();
+        assert_eq!(set2.strips.len(), 1);
+        assert!(set2.strips[0].group.is_none());
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

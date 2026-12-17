@@ -1,10 +1,6 @@
 //! pHash（DCT 64bit）与简化 SSIM（全局统计版），FR-M2-01 / 设计文档 §5.2。
-//!
-//! v0.3.0：新增**前景加权**变体（`phash_masked` / `ssim_masked`）。
-//! M2 的输入已由二值掩码改为彩色原帧，若直接对全图算相似度，
-//! 背景纹理/运动会拉高帧间差异，导致同一句被反复判为新句（碎片化）。
-//! 加权版只在前景掩码覆盖的像素上统计，背景不参与 —— 既让 OCR 拿到保真原帧，
-//! 又让同句判定仍聚焦文字变化，阈值语义与 v0.2.0 保持一致。
+//! `phash_masked` / `ssim_masked` 只在前景掩码覆盖的像素上统计：
+//! 背景纹理/运动不参与，同句判定聚焦文字变化，OCR 仍拿到保真原帧。
 
 use image::GrayImage;
 
@@ -165,7 +161,7 @@ pub fn is_same_subtitle(prev: &GrayImage, cur: &GrayImage, phash_threshold: u32,
     is_same_subtitle_hashed(phash(prev), phash(cur), prev, cur, phash_threshold, ssim_threshold)
 }
 
-/// 前景加权同句判定（v0.3.0，M2 主路径）。
+/// 前景加权同句判定（M2 主路径）。
 /// 哈希已缓存；SSIM 只在前景并集上统计，背景纹理不干扰。
 pub fn is_same_subtitle_masked(
     prev_hash: u64,

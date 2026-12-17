@@ -81,14 +81,13 @@ pub struct Manifest {
     /// 条带参数指纹（去重阈值 / 代表帧数等），失配重置 M2–M6。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub strip_hash: Option<String>,
-    /// 预检产物版本标记（BUG-04）。
-    ///
-    /// `detect_hash` 失配只重置 M1–M6，**不含 M0**，所以 M0 产出的
-    /// `roi_candidates.json` 会跨版本复用。当候选坐标的换算规则本身
-    /// 被修正时（如 v0.3.0 的探测帧宽度分母错误），必须显式失效 M0，
-    /// 否则修复后的 M1 仍会读到旧的错位候选。
+    /// 预检产物版本标记。`detect_hash` 失配只重置 M1–M6，不含 M0；
+    /// 候选坐标换算规则变化时靠本字段显式失效 M0，避免复用旧候选。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preflight_ver: Option<String>,
+    /// 输出产物相对路径列表（如 output/视频名.srt），供 GUI/API 读取实际文件名。
+    #[serde(default)]
+    pub outputs: Vec<String>,
     #[serde(skip)]
     path: PathBuf,
     #[serde(skip)]
@@ -118,6 +117,7 @@ impl Manifest {
                 detect_hash: None,
                 strip_hash: None,
                 preflight_ver: None,
+                outputs: Vec::new(),
                 path: path.to_path_buf(),
                 stage_start: BTreeMap::new(),
             }
@@ -244,8 +244,8 @@ impl Manifest {
         self.status = "pending".into();
     }
 
-    /// 显式失效某阶段及其后续（BUG-04：M0 不在 detect_hash 的重置范围内，
-    /// 预检产物版本推进时需要单独失效）。**不落盘**，由调用方 save()。
+    /// 显式失效某阶段及其后续（M0 不在 detect_hash 重置范围内，需单独失效）。
+    /// **不落盘**，由调用方 save()。
     pub fn invalidate_from(&mut self, stage: Stage) {
         let from = Stage::ALL.iter().position(|s| *s == stage).unwrap_or(0);
         self.reset_stages(from);
@@ -299,9 +299,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// BUG-04 回归：detect_hash 失配**不会**重置 M0，所以旧工作目录里
-    /// 按错误分母算出的 roi_candidates.json 会被继续复用。
-    /// invalidate_from(M0) 必须能把 M0 及其后续全部打回 pending。
+    /// detect_hash 失配不重置 M0；invalidate_from(M0) 必须把 M0 及后续打回 pending。
     #[test]
     fn invalidate_from_m0_covers_preflight() {
         let dir = std::env::temp_dir().join(format!("hse_inval_{}", std::process::id()));

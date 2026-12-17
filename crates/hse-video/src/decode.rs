@@ -1,10 +1,7 @@
-//! ffmpeg rawvideo 管道解码：顺序帧流（M1 检测）与 seek 单帧（M0 探测帧）。
-//!
-//! v0.3.0：顺序帧流改为 **rgb24 彩色**输出。M1 需要同时得到
-//! ① 用于背景差分/有无字幕判定的灰度视图（内存内转换，不落盘）
-//! ② 用于去重与 OCR 的**原帧彩色图**（保留笔画灰度、抗锯齿与字幕颜色）。
-//! 此前只输出 gray 且落盘的是二值掩码，OCR 输入严重失真。
-//! 缩放与 ROI 裁剪仍由 ffmpeg scale/crop 完成，减少管道带宽。
+//! ffmpeg rawvideo 管道解码：顺序帧流（M1）与 seek 单帧（M0）。
+//! 顺序流输出 rgb24：内存内转灰度供背景差分/有无字幕判定，
+//! 原帧彩色图供去重与 OCR（保留笔画灰度、抗锯齿与颜色）。
+//! 缩放与 ROI 裁剪由 ffmpeg scale/crop 完成，减少管道带宽。
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -15,7 +12,7 @@ use image::{GrayImage, RgbImage};
 
 use crate::{ffmpeg_bin, tool_missing};
 
-/// 一帧彩色原帧 + 时间戳（v0.3.0 新增，M1 Pass 2 供 OCR/去重）。
+/// 一帧彩色原帧 + 时间戳（M1 Pass 2，供去重与 OCR）。
 #[derive(Debug, Clone)]
 pub struct RgbFrame {
     pub t: f64,
@@ -78,9 +75,9 @@ pub struct FrameReader {
     frame_bytes: usize,
     channels: usize,
     next_index: u64,
-    /// N5：与 fps 滤镜同源的采样帧率；告警与时间戳契约都用它
+    /// 与 fps 滤镜同源的采样帧率；告警与时间戳契约都用它
     sample_fps: f64,
-    /// N5：由 duration_limit / expected_duration 推算的预期帧数，reap 时校验漂移
+    /// 由 duration_limit / expected_duration 推算的预期帧数，reap 时校验漂移
     expected_frames: Option<u64>,
     start_t: f64,
     finished: bool,
@@ -95,7 +92,7 @@ pub struct FrameReaderSpec<'a> {
     pub roi: Option<(u32, u32, u32, u32)>,
     pub start_t: f64,
     pub duration_limit: Option<f64>,
-    /// N5：仅用于**帧数自洽告警**的预期时长（通常传 VideoMeta.duration）。
+    /// 仅用于**帧数自洽告警**的预期时长（通常传 VideoMeta.duration）。
     /// 不传给 ffmpeg、不改变 `-t` 行为；`duration_limit` 为 None 时用它作基准。
     pub expected_duration: Option<f64>,
     /// 已知的裁剪前尺寸（ROI 尺寸或视频原尺寸，来自 M0 元数据）。
@@ -103,7 +100,6 @@ pub struct FrameReaderSpec<'a> {
     pub src_size: Option<(u32, u32)>,
     /// true = 输出 rgb24 彩色原帧（M1 Pass 2，供 OCR/去重）；
     /// false = 输出 gray（M1 Pass 1 背景建模，只需灰度，省 2/3 管道带宽）。
-    /// v0.3.0 新增；默认调用方显式指定。
     pub color: bool,
 }
 
@@ -122,29 +118,14 @@ impl FrameReader {
             cmd.args(["-t", &format!("{d:.3}")]);
         }
 
-        // BUG-01 修复：输出尺寸必须在 spawn 之前**唯一确定**，且与滤镜实际输出逐字节一致。
-        //
-        // 事故根因（v0.3.0）：旧实现用 `crop=w:h:x:y`（默认 exact=0）+ `scale=W:-2`，
-        // 让 ffmpeg 自行协商色度对齐与高度取偶：
-        //   · exact=0 时 crop 对 yuv420p 把 w/h/x/y 向下取偶（vf_crop.c），
-        //     名义 2401×191 实际输出 2400×190，每帧少 7773 字节；
-        //   · `scale=W:-2` 的高度由 swscale 依 SAR/取整规则决定，实测与
-        //     round-even 公式在 29/1857 个宽度上不一致（如 1000:-2 → 562 而非 563）。
-        // Rust 端按名义尺寸 read_exact → 字节流逐帧累积失步 → 落盘图像整体斜切
-        // （行距错位）+ 纵向截断左右交换。
-        //
-        // 现在改为：crop 显式 `exact=1`（禁止隐式取偶，尺寸严格等于请求值），
-        // scale 显式写死目标宽高（不用 -2 让 ffmpeg 猜）。两者都在 Rust 端算好，
-        // ffmpeg 只负责执行，不再有任何隐式协商。
+        // 输出尺寸必须在 spawn 前唯一确定，且与滤镜实际输出逐字节一致。
+        // crop 用 exact=1 禁止隐式取偶，scale 显式写死 W:H，不留 ffmpeg 协商空间。
         let (width, height) = match spec.src_size {
             Some((w, h)) => out_size_from(w, h, spec.out_width),
             None => probe_out_size(spec.video, spec.roi, spec.out_width)?,
         };
-        // N5 契约：滤镜链**首项必须是 fps=N**。fps 滤镜把任意 VFR / 非零
-        // start_time 的输入 CFR 化，输出 PTS 严格为 0, 1/N, 2/N, ...；
+        // 滤镜链首项必须是 fps=N：fps 将 VFR/非零 start_time 归一化为从 0 起的 CFR，
         // stamp() 的 frame_timestamp 正是这一网格，二者必须同源。
-        // （实测完整 ffmpeg 9.0.2：start=3.0 的 TS、setpts 构造的 VFR 源，
-        //   fps=3 输出 showinfo 首三帧 pts_time 均为 0 / 0.333333 / 0.666667。）
         let mut filters: Vec<String> = vec![format!("fps={}", spec.sample_fps)];
         debug_assert!(filters[0].starts_with("fps="), "frame_timestamp 契约依赖 fps 滤镜 CFR 化");
         if let Some((x, y, w, h)) = spec.roi {
@@ -260,7 +241,7 @@ impl FrameReader {
         Ok(Some(GrayFrame { t, frame_index, img }))
     }
 
-    /// 读取下一帧彩色原帧（v0.3.0，M1 Pass 2）。仅在 `color=true` 的流上可用。
+    /// 读取下一帧彩色原帧（M1 Pass 2）。仅在 `color=true` 的流上可用。
     pub fn next_rgb_frame(&mut self) -> Result<Option<RgbFrame>> {
         self.next_rgb_frame_recycle(None)
     }
@@ -311,12 +292,7 @@ impl Drop for FrameReader {
 
 /// 用 ffprobe 计算 crop/scale 后的输出尺寸。
 ///
-/// BUG-04 修复：`out_width` 是**目标宽度上限**，不是无条件缩放目标。
-/// 视频宽小于它时（如 640 宽视频配 probe_frame_width=960）旧实现仍下发
-/// `scale=960:-2` 把画面**放大**，而 ROI 候选换算用的 scale 因子
-/// `meta.width / probe_frame_width < 1` 又按比例**缩小** y/height，
-/// 两个方向相反的换算叠加 → ROI 落在完全错误的位置。
-/// 现在统一「只缩不涨」，与 out_size_from 保持同一语义。
+/// `out_width` 是宽度上限，只缩不涨，与 out_size_from 同语义。
 fn probe_out_size(video: &Path, roi: Option<(u32, u32, u32, u32)>, out_width: u32) -> Result<(u32, u32)> {
     let meta = crate::probe::probe_video(video)?;
     let (w, h) = match roi {
@@ -330,7 +306,7 @@ fn probe_out_size(video: &Path, roi: Option<(u32, u32, u32, u32)>, out_width: u3
 ///
 /// 语义：`out_width` 为宽度上限，只缩不涨；缩放时高度按纵横比就近取偶。
 /// 该结果同时用于**下发给 ffmpeg 的显式 scale 目标**与 Rust 端 read_exact
-/// 的帧字节数，二者同源，不存在协商空间（BUG-01）。
+/// 的帧字节数，二者同源，不存在协商空间。
 fn out_size_from(w: u32, h: u32, out_width: u32) -> (u32, u32) {
     if out_width == 0 || out_width >= w {
         (w, h)
@@ -339,22 +315,15 @@ fn out_size_from(w: u32, h: u32, out_width: u32) -> (u32, u32) {
     }
 }
 
-/// 探测帧的实际宽度（BUG-04）：ROI 候选从探测帧坐标换算回原始分辨率时，
-/// 必须用**探测帧真实宽度**作分母，而不是配置里的 probe_frame_width ——
-/// 后者在视频本身更窄时与实际抽帧宽度不符（只缩不涨）。
+/// 探测帧的实际宽度：ROI 候选换算用真实宽度作分母；视频较窄时只缩不涨。
 pub fn probe_frame_width(src_width: u32, configured: u32) -> u32 {
     if configured == 0 || configured >= src_width { src_width } else { configured }
 }
 
-/// N5 修复：帧时间戳取自 **ffmpeg `fps=N` 滤镜的 CFR 网格**，而非逐帧累加。
-///
-/// `start_t + idx / sample_fps` 一次算出（乘法式递推，不做浮点累加，长视频不累积误差）。
-/// 该契约成立的前提是滤镜链首项为 `fps=N`（`FrameReader::spawn` 有 debug_assert 守护）：
-/// fps 滤镜会把 VFR 输入与容器的非零 start_time 一并归一化，输出 PTS 严格为
-/// `0, 1/N, 2/N, ...`；ffmpeg CLI 在 `-ss` 时也已把 seek 起点重置为 0，故再加
-/// `start_t` 即绝对时间。
-/// 实测（完整 ffmpeg 9.0.2 + showinfo）：start=3.0 的 TS、`setpts` 构造的 VFR 源，
-/// `fps=3` 输出前三帧 pts_time 均为 0 / 0.333333 / 0.666667，与本函数一致。
+/// 帧时间戳取自 ffmpeg `fps=N` 滤镜的 CFR 网格，而非逐帧累加。
+/// `start_t + idx / sample_fps` 一次算出，避免浮点累加误差；
+/// 前提是滤镜链首项为 `fps=N`（`FrameReader::spawn` 有 debug_assert 守护），
+/// fps 将 VFR 与非零 start_time 归一化为从 0 起的 PTS，`start_t` 再加即绝对时间。
 pub fn frame_timestamp(start_t: f64, idx: u64, sample_fps: f64) -> f64 {
     debug_assert!(sample_fps > 0.0);
     start_t + idx as f64 / sample_fps
@@ -386,13 +355,8 @@ fn seek_raw(
     cmd.args(["-hide_banner", "-loglevel", "error", "-ss", &format!("{t:.3}"), "-i"])
         .arg(video)
         .args(["-frames:v", "1"]);
-    // BUG-01 修复（seek 路径）：显式写死 scale 目标宽高，不用 `-2`。
-    //
-    // 实测：带 `-ss` 时 ffmpeg 会在滤镜图**入口**插入 auto_scale 做色彩转换
-    // （`-ss` 走 trim_in 分支），导致下游 crop 收到的已是 rgb24、不再色度取偶；
-    // 不带 `-ss` 时 auto_scale 插在 crop 之后，crop 仍按 yuv420p 取偶。
-    // 同一份参数在两条路径上输出尺寸不同 —— 这类隐式协商必须彻底消除。
-    // 显式 `scale=W:H` 已实测严格等于给定值，与 out_size_from 同源。
+    // seek 路径同样显式 scale=W:H：`-ss` 会改变滤镜图拓扑，隐式协商会让
+    // 同参数的两条路径输出尺寸不同；显式目标与 out_size_from 同源。
     if out_width > 0 {
         cmd.args(["-vf", &format!("scale={w}:{h},format={fmt}")]);
     } else {
@@ -485,13 +449,30 @@ pub fn extract_probe_frames_sized(
     Ok(frames)
 }
 
+/// 同 extract_probe_frames_sized，但不落盘（内存模式 M0 用）。
+pub fn extract_probe_frames_gray(
+    video: &Path,
+    duration: f64,
+    n: u32,
+    out_width: u32,
+    src_size: Option<(u32, u32)>,
+) -> Result<Vec<GrayImage>> {
+    let src = match src_size {
+        Some(s) => s,
+        None => { let m = crate::probe::probe_video(video)?; (m.width, m.height) }
+    };
+    let mut frames = Vec::with_capacity(n as usize);
+    let last_t = (duration - 0.1).max(0.0);
+    for i in 0..n {
+        let t = if n <= 1 { 0.0 } else { last_t * (i as f64) / ((n - 1) as f64) };
+        frames.push(seek_gray_frame_sized(video, t, out_width, Some(src))?);
+    }
+    Ok(frames)
+}
+
 /// 等比缩放到 out_width 时的目标高（就近取偶，最小 2）。
-///
-/// BUG-01：本函数结果是**下发给 ffmpeg 的显式 scale 高度**，不再依赖
-/// `scale=W:-2` 的隐式推导。实测 `-2` 与本公式在 1857 个宽度里有 29 处
-/// 不一致（如 1920x1080 → 1000 宽时 ffmpeg 给 562、公式给 563），
-/// 任何一处不一致都会让 rawvideo 管道字节数与 read_exact 失步。
-/// 显式下发后，ffmpeg 输出严格等于本函数结果（已实测逐点一致）。
+/// 该值下发给 ffmpeg 的显式 scale 高度，与 read_exact 字节数同源；
+/// 不用 `scale=W:-2` 是因为其隐式取整与本公式不一致，会导致管道失步。
 pub fn scaled_even_height(src_w: u32, src_h: u32, out_width: u32) -> u32 {
     if out_width == 0 || out_width >= src_w || src_w == 0 {
         return src_h;
@@ -576,9 +557,7 @@ mod tests {
         assert_eq!(out_size_from(1000, 533, 960), (960, 512));
     }
 
-    /// BUG-01 回归：事故任务的真实 ROI（2401×191，宽高双奇数）。
-    /// 名义尺寸必须原样保留 —— crop 已带 exact=1，ffmpeg 不再取偶，
-    /// frame_bytes 与实际输出严格相等，不会再逐帧累积失步。
+    /// 奇数尺寸 ROI 必须原样保留：crop exact=1 下 frame_bytes 与实际输出严格相等。
     #[test]
     fn odd_roi_size_preserved_no_stride_drift() {
         let (w, h) = out_size_from(2401, 191, 0);
@@ -590,8 +569,7 @@ mod tests {
         assert_eq!(frame_bytes - 2400 * 190 * 3, 7773);
     }
 
-    /// BUG-04 回归：视频宽 < probe_frame_width 时探测帧不放大，
-    /// 换算分母必须用探测帧真实宽度（否则 scale 因子 <1 把 ROI 反向压缩）。
+    /// 窄视频探测帧不放大，换算分母必须用真实宽度（否则 ROI 被反向压缩）。
     #[test]
     fn probe_width_never_upscales() {
         assert_eq!(probe_frame_width(3840, 960), 960);
@@ -604,7 +582,7 @@ mod tests {
         assert_eq!(out_size_from(640, 360, pw), (640, 360));
     }
 
-    /// N5 回归：时间戳严格落在 fps 滤镜的 CFR 网格上，且无逐帧累加漂移。
+    /// 时间戳严格落在 fps 滤镜的 CFR 网格上，且无逐帧累加漂移。
     #[test]
     fn frame_timestamp_follows_cfr_grid() {
         // 与 ffmpeg showinfo 实测一致：fps=3 → 0 / 0.333333 / 0.666667
@@ -620,7 +598,7 @@ mod tests {
         assert_eq!(frame_timestamp(2.5, 10_000, 3.0), 2.5 + 10_000.0 / 3.0);
     }
 
-    /// N5 回归：预期帧数用于 reap 时的 CFR 网格自洽校验。
+    /// 预期帧数用于 reap 时的 CFR 网格自洽校验。
     #[test]
     fn expected_frame_count_matches_cfr_grid() {
         assert_eq!(expected_frame_count(Some(10.0), 3.0), Some(30));

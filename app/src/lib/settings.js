@@ -67,6 +67,16 @@ export const SETTING_DEFS = [
     default: 0.7, min: 0.1, max: 0.99, step: 0.05,
     help: "低于该置信度的字幕标记为待复核（并触发自动重试）。调高→更多条目被复核/重试，更稳但更慢。",
   },
+  {
+    key: "ocrDensity", group: "recognition", label: "识别密度模式", type: "select",
+    default: "default",
+    options: [
+      { value: "default", label: "默认（去重后代表帧识别）" },
+      { value: "adaptive", label: "自适应（短字幕/低置信句逐帧识别）" },
+      { value: "dense", label: "密集识别（每帧都识别后合并去重）" },
+    ],
+    help: "默认：图像去重后每句只识别代表帧，速度最快。自适应：保留默认流程，短闪（<0.5s）句子逐帧识别后择优合并，短字幕更准。密集识别：所有字幕帧逐帧识别再合并，精度优先但耗时约为默认的 6~18 倍。",
+  },
   // ---- 检测 ----
   {
     key: "searchFps", group: "detection", label: "检测采样帧率(fps)", type: "number",
@@ -92,12 +102,12 @@ export const SETTING_DEFS = [
   {
     key: "phashThreshold", group: "strip", label: "去重感知哈希阈值", type: "number",
     default: 10, min: 0, max: 32, step: 1,
-    help: "相邻帧哈希汉明距离≤该值视为同一句。调大→更多帧被合并（少识别、快），但相邻相似句可能被并掉；调小→更敏感（多识别、慢）。v0.3.0 起只在字幕文字区域比较，背景变化不干扰。",
+    help: "相邻帧哈希汉明距离≤该值视为同一句。调大→更多帧被合并（少识别、快），但相邻相似句可能被并掉；调小→更敏感（多识别、慢）。只在字幕文字区域（前景掩码）比较，背景变化不干扰。",
   },
   {
     key: "ssimThreshold", group: "strip", label: "去重结构相似度阈值", type: "number",
     default: 0.88, min: 0.5, max: 0.99, step: 0.01,
-    help: "结构相似度≥该值也视为同一句（哈希的兜底）。调低→合并更激进；调高→更保守。两句不同字幕被合并成一条时调高。v0.3.0 起只统计字幕文字区域，画面背景运动不再影响判定。",
+    help: "结构相似度≥该值也视为同一句（哈希的兜底）。调低→合并更激进；调高→更保守。两句不同字幕被合并成一条时调高。只统计字幕文字区域，画面背景运动不影响判定。",
   },
   {
     key: "maxOcrImageWidth", group: "strip", label: "识别图最大宽度(px)", type: "number",
@@ -120,6 +130,12 @@ export const SETTING_DEFS = [
     default: true,
     help: "折叠重复标点（如 !!! → !）。不影响识别本身，仅清理输出。",
   },
+  // ---- 调试 ----
+  {
+    key: "debugMode", group: "debug", label: "调试模式（保留中间文件与日志）", type: "bool",
+    default: false,
+    help: "关闭（默认）：不在硬盘产生中间图像和任务日志，仅保留 manifest 等几 KB 状态文件，任务结束后目录很小。开启：把每一帧原帧、掩码、条带、网格 PNG 和 run.log 等全部写入任务工作目录，便于排查问题，但会占用数百 MB 到数 GB 磁盘。",
+  },
 ];
 
 export const GROUPS = [
@@ -128,6 +144,7 @@ export const GROUPS = [
   { id: "detection", label: "字幕检测" },
   { id: "strip", label: "条带与去重" },
   { id: "post", label: "后处理" },
+  { id: "debug", label: "调试" },
 ];
 
 export function defaultSettings() {

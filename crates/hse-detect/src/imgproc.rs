@@ -1,14 +1,7 @@
 //! 纯 Rust 图像算法：Otsu、积分图自适应阈值、3x3 中值、CLAHE、轻锐化。
-//!
-//! ## v0.3.0 定位澄清（重要）
-//! 主路径**不做二值化**：M1 落盘彩色原帧供 OCR，掩码仅用于检测判定与去重加权。
-//! 此前的 `clean_text_image`（CLAHE→自适应二值化→中值→锐化）从未被任何
-//! 主路径调用，且其第二步就把图二值化 —— 接入它只会继续丢失笔画灰度信息，
-//! 故**删除该函数**，避免误导后续维护者以为"清理链没生效"是缺陷。
-//!
-//! 保留并新增的是**保灰度增强** `enhance_text_image`（CLAHE + 轻锐化，不二值化），
-//! 作为可选增强供低对比度字幕场景使用；`otsu` / `adaptive_threshold` 保留为
-//! 通用工具与单测基准（掩码生成用的是背景差分，不是它们）。
+//! 主路径不做二值化：M1 落盘彩色原帧供 OCR，掩码仅用于检测判定与去重加权。
+//! `enhance_text_image` 为保灰度增强（CLAHE + 轻锐化），默认不启用；
+//! `otsu` / `adaptive_threshold` 为通用工具（掩码由背景差分生成）。
 
 use image::GrayImage;
 
@@ -84,27 +77,29 @@ pub fn adaptive_threshold(gray: &GrayImage, win: u32, offset: i32) -> GrayImage 
     out
 }
 
-/// 3x3 中值滤波（去孤立噪点，保笔画）。
+/// 3x3 中值滤波（去孤立噪点，保笔画）。按行并行，边界钳位与原实现一致。
 pub fn median3(gray: &GrayImage) -> GrayImage {
-    let w = gray.width();
-    let h = gray.height();
-    let mut out = GrayImage::new(w, h);
-    let mut win = [0u8; 9];
-    for y in 0..h {
+    use rayon::prelude::*;
+    let w = gray.width() as usize;
+    let h = gray.height() as usize;
+    let mut out = GrayImage::new(gray.width(), gray.height());
+    if w == 0 || h == 0 { return out; }
+    let src = gray.as_raw();
+    out.as_mut().par_chunks_mut(w).enumerate().for_each(|(y, orow)| {
+        let ym = y.saturating_sub(1);
+        let yp = (y + 1).min(h - 1);
         for x in 0..w {
-            let mut n = 0;
-            for dy in -1i32..=1 {
-                for dx in -1i32..=1 {
-                    let xx = (x as i32 + dx).clamp(0, w as i32 - 1) as u32;
-                    let yy = (y as i32 + dy).clamp(0, h as i32 - 1) as u32;
-                    win[n] = gray.get_pixel(xx, yy).0[0];
-                    n += 1;
-                }
-            }
+            let xm = x.saturating_sub(1);
+            let xp = (x + 1).min(w - 1);
+            let mut win = [
+                src[ym * w + xm], src[ym * w + x], src[ym * w + xp],
+                src[y * w + xm], src[y * w + x], src[y * w + xp],
+                src[yp * w + xm], src[yp * w + x], src[yp * w + xp],
+            ];
             win.sort_unstable();
-            out.put_pixel(x, y, image::Luma([win[4]]));
+            orow[x] = win[4];
         }
-    }
+    });
     out
 }
 
@@ -192,7 +187,7 @@ pub fn sharpen(gray: &GrayImage, amount: f64) -> GrayImage {
     out
 }
 
-/// 保灰度文字增强（v0.3.0）：CLAHE 局部对比度拉伸 + 轻锐化，**不二值化**。
+/// 保灰度文字增强：CLAHE 局部对比度拉伸 + 轻锐化，不二值化。
 ///
 /// 与被删除的 `clean_text_image` 的关键区别：跳过自适应二值化，
 /// 保留笔画灰度过渡与抗锯齿边缘 —— 这是 OCR 精度所依赖的信息。

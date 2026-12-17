@@ -21,7 +21,7 @@ struct Args {
 async fn main() {
     let args = Args::parse();
     std::fs::create_dir_all(&args.work_root).expect("无法创建工作根目录");
-    hse_core::logging::init(&args.work_root.join("logs"), false);
+    hse_core::logging::init(None, false);
 
     let state = hse_api::AppState {
         store: Arc::new(hse_api::tasks::TaskStore::new()),

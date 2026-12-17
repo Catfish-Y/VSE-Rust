@@ -7,18 +7,30 @@ use hse_core::error::{HseError, Result};
 use hse_core::timeutil::srt_timestamp;
 use hse_core::workdir::WorkDir;
 
-/// 按配置格式写出字幕文件，返回产物相对路径列表。
+/// 输出文件名主干：取源视频文件名（去扩展名），空则回退 "subtitles"。
+pub fn output_stem(video: &str) -> String {
+    std::path::Path::new(video)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("subtitles")
+        .to_string()
+}
+
+/// 按配置格式写出字幕文件（以源视频名命名，同名覆盖），返回产物相对路径列表。
 pub fn write_outputs(subs: &FinalSubtitles, formats: &[String], encoding: &str, wd: &WorkDir) -> Result<Vec<String>> {
     let mut outputs = Vec::new();
+    let stem = output_stem(&subs.video);
     for fmt in formats {
         match fmt.as_str() {
             "srt" => {
-                let path = wd.output().join("subtitles.srt");
+                let path = wd.output().join(format!("{stem}.srt"));
                 write_srt(subs, &path, encoding == "utf-8-sig")?;
                 outputs.push(wd.relative(&path));
             }
             "json" => {
-                let rel = wd.save_json(&wd.output().join("subtitles.json"), subs)?;
+                let rel = wd.save_json(&wd.output().join(format!("{stem}.json")), subs)?;
                 outputs.push(rel);
             }
             "ass" => return Err(HseError::EngineNotReady("ASS 输出为二期功能（FR-M6-03）".into())),
@@ -96,6 +108,24 @@ mod tests {
         let empty = FinalSubtitles { video: "a".into(), language: "zh".into(), subtitles: vec![] };
         write_srt(&empty, &p, false).unwrap();
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn output_names_follow_video_stem() {
+        let dir = std::env::temp_dir().join(format!("hse_out_name_{}", std::process::id()));
+        let wd = WorkDir::create(&dir).unwrap();
+        let subs = FinalSubtitles {
+            video: "D:/videos/示例 视频.mp4".into(),
+            language: "zh".into(),
+            subtitles: vec![],
+        };
+        let formats = vec!["srt".to_string(), "json".to_string()];
+        let outs = write_outputs(&subs, &formats, "utf-8-sig", &wd).unwrap();
+        assert_eq!(outs, vec!["output/示例 视频.srt", "output/示例 视频.json"]);
+        assert!(wd.output().join("示例 视频.srt").is_file());
+        assert_eq!(output_stem("no_ext"), "no_ext");
+        assert_eq!(output_stem(""), "subtitles");
         std::fs::remove_dir_all(&dir).ok();
     }
 }

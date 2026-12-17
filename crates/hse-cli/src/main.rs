@@ -1,6 +1,6 @@
 //! hse CLI：全流程编排（FR-INT-01/03，FR-M6-04 CLI 部分）。
 //! 用法:
-//!   hse extract --video <path> [--config <path>] [--output-dir <dir>] [--format srt,json] [--verbose]
+//!   hse extract --video <path> [--config <path>] [--output-dir <dir>] [--format srt,json] [--verbose] [--debug]
 //!   hse init-config --video <path> [--out config.json]
 
 use std::path::PathBuf;
@@ -32,6 +32,9 @@ enum Command {
         format: String,
         #[arg(long, short)]
         verbose: bool,
+        /// 调试模式：保留全部中间图像与日志（默认仅保留 manifest 等小 JSON）
+        #[arg(long)]
+        debug: bool,
     },
     /// 生成默认配置模板
     InitConfig {
@@ -45,8 +48,8 @@ enum Command {
 fn main() {
     let cli = Cli::parse();
     let code = match cli.command {
-        Command::Extract { video, config, output_dir, format, verbose } => {
-            run_extract(video, config, output_dir, format, verbose)
+        Command::Extract { video, config, output_dir, format, verbose, debug } => {
+            run_extract(video, config, output_dir, format, verbose, debug)
         }
         Command::InitConfig { video, out } => {
             let cfg = Config::template(&video.to_string_lossy(), "./work");
@@ -62,7 +65,7 @@ fn main() {
     std::process::exit(code);
 }
 
-fn run_extract(video: PathBuf, config: Option<PathBuf>, output_dir: PathBuf, format: String, verbose: bool) -> i32 {
+fn run_extract(video: PathBuf, config: Option<PathBuf>, output_dir: PathBuf, format: String, verbose: bool, debug: bool) -> i32 {
     let mut cfg = match config {
         Some(p) => match Config::load(&p) {
             Ok(c) => c,
@@ -73,17 +76,20 @@ fn run_extract(video: PathBuf, config: Option<PathBuf>, output_dir: PathBuf, for
     cfg.video = video.to_string_lossy().into_owned();
     cfg.workdir = output_dir.to_string_lossy().into_owned();
     cfg.output.formats = format.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
-
-    let wd = match hse_core::WorkDir::create(&cfg.workdir) {
-        Ok(w) => w,
-        Err(e) => { eprintln!("{e}"); return e.exit_code(); }
-    };
-    hse_core::logging::init(&wd.logs(), verbose);
+    if debug {
+        cfg.artifacts.mode = "debug".into();
+    }
 
     if let Err(e) = cfg.validate() {
         eprintln!("{e}");
         return e.exit_code();
     }
+    let wd = match hse_core::WorkDir::create_mode(&cfg.workdir, cfg.debug_mode()) {
+        Ok(w) => w,
+        Err(e) => { eprintln!("{e}"); return e.exit_code(); }
+    };
+    let log_dir = if cfg.debug_mode() { Some(wd.logs()) } else { None };
+    hse_core::logging::init(log_dir.as_deref(), verbose);
     // 配置快照落盘（可复现）
     let _ = wd.save_json(&wd.config(), &cfg);
 

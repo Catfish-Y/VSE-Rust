@@ -20,6 +20,23 @@ pub struct Config {
     pub post: PostConfig,
     #[serde(default)]
     pub output: OutputConfig,
+    #[serde(default)]
+    pub artifacts: ArtifactsConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArtifactsConfig {
+    /// memory（默认）：图像中间产物与日志不落盘，仅保留 manifest 等小 JSON；
+    /// debug：全部中间图像与日志落盘，便于排查。
+    #[serde(default = "a_mode")]
+    pub mode: String,
+}
+
+fn a_mode() -> String { "memory".into() }
+
+impl Default for ArtifactsConfig {
+    fn default() -> Self { Self { mode: a_mode() } }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -104,20 +121,10 @@ impl Roi {
         Roi { x, y, width: r.saturating_sub(x), height: b.saturating_sub(y) }
     }
 
-    /// BUG-01/07 修复：把 ROI 对齐到 ffmpeg `crop` 滤镜的实际行为。
-    ///
-    /// ffmpeg crop 默认 `exact=0`，对 yuv420p/yuv422p 等色度二次采样格式会把
-    /// 请求的 x/y/w/h **向下取偶**（vf_crop.c: `s->w &= ~((1<<hsub)-1)` 等）。
-    /// 若 Rust 端按名义（可能为奇数）尺寸计算 rawvideo 管道的帧字节数，
-    /// 与 ffmpeg 实际输出（偶数尺寸）不符 → 字节流切分逐帧失步，
-    /// 落盘图像出现整体斜切 + 纵向截断交换（v0.3.0 实测事故根因）。
-    ///
-    /// 本方法在**进入任何 ffmpeg crop / 尺寸计算之前**统一执行同样的取偶，
-    /// 保证名义值 == 实际输出值。所有产生 ROI 的路径（CLI 自动候选、
-    /// 用户手选、GUI 候选）都必须经过它。
-    ///
-    /// - x/y/w/h 一律向下取偶（只缩不涨，不会越出 clamp 后的帧边界）；
-    /// - 对齐后宽或高 < 2（ffmpeg crop 会报错）返回 None。
+    /// 对齐 ROI 到偶数坐标/尺寸：ffmpeg crop 对色度二次采样格式会隐式取偶，
+    /// 此处提前统一，保证名义值 == 实际输出，rawvideo 字节切分不失步。
+    /// 所有产生 ROI 的路径（自动候选、用户手选、GUI）都必须经过它。
+    /// 只缩不涨；对齐后宽或高 < 2 返回 None。
     pub fn align_chroma(&self) -> Option<Roi> {
         let x = self.x & !1;
         let y = self.y & !1;
@@ -131,11 +138,9 @@ impl Roi {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StripConfig {
-    /// 采样帧率**兜底值**（BUG-05）。
-    ///
-    /// M2 的断句阈值与 end_t 补偿现在由 `frames.json` 的实测抽帧间隔决定
-    /// （见 `hse_strip::measured_sample_interval`），本字段仅在帧记录
-    /// 不足/时间戳异常时回退使用。要调时间轴精度请改 `detection.search_fps`。
+    /// 采样帧率兜底值：M2 的断句/end_t 由 `frames.json` 实测间隔决定
+    /// （见 `hse_strip::measured_sample_interval`），本字段仅在帧记录不足时回退。
+    /// 要调时间轴精度请改 `detection.search_fps`。
     #[serde(default = "s_fps")]
     pub fps: f64,
     #[serde(default = "s_phash")]
@@ -227,6 +232,9 @@ pub struct RecognitionConfig {
     pub fallback_endpoint: Option<String>,
     #[serde(default = "r_conf")]
     pub review_confidence_threshold: f64,
+    /// 识别密度：default（去重后代表帧）| adaptive（短闪/低置信句逐帧）| dense（全部帧逐帧）
+    #[serde(default = "r_density")]
+    pub ocr_density: String,
     /// ONNX PP-OCRv6 引擎配置（runtime=onnx 时生效）
     #[serde(default)]
     pub onnx: OnnxConfig,
@@ -259,13 +267,11 @@ pub struct OnnxConfig {
     pub device: String,
     /// DirectML 设备序号（DXGI 适配器枚举序，0 = 默认适配器）。
     /// 多显卡机器可指定独显；序号无效时回退默认设备并告警。
-    /// v0.3.0：优先用 gpu_name 匹配，本字段退化为兼容/兜底。
+    /// 优先用 gpu_name 匹配，本字段为兼容兜底。
     #[serde(default)]
     pub gpu_id: i32,
     /// GPU 友好名称（如 "NVIDIA GeForce GTX 1070 with Max-Q Design"）。
-    /// v0.3.0 新增：UI 按名称选择而非序号——名称比序号稳定
-    /// （插拔显卡/驱动更新会改变 DXGI 序号，名称不变）。
-    /// 匹配不到时回退 gpu_id，再回退默认适配器。None = 未指定。
+    /// UI 按名称选择：名称比 DXGI 序号稳定；匹配不到回退 gpu_id，再回退默认适配器。
     #[serde(default)]
     pub gpu_name: Option<String>,
     /// CPU 推理线程数（intra-op）。0 = 自动（逻辑核数的一半，2~8）。
@@ -338,6 +344,7 @@ fn r_timeout() -> u64 { 120 }
 fn r_batch() -> u32 { 1 }
 fn r_temp() -> f64 { 0.2 }
 fn r_conf() -> f64 { 0.7 }
+fn r_density() -> String { "default".into() }
 
 impl Default for RecognitionConfig {
     fn default() -> Self {
@@ -347,6 +354,7 @@ impl Default for RecognitionConfig {
             temperature: r_temp(), server_bin: None, model_path: None,
             mmproj_path: None, fallback_endpoint: None,
             review_confidence_threshold: r_conf(),
+            ocr_density: r_density(),
             onnx: OnnxConfig::default(),
         }
     }
@@ -414,8 +422,17 @@ impl Config {
         if let Ok(v) = std::env::var("HSE_VIDEO") { self.video = v; }
     }
 
+    /// 是否调试模式：中间图像与日志落盘。
+    pub fn debug_mode(&self) -> bool { self.artifacts.mode == "debug" }
+
     pub fn validate(&self) -> Result<()> {
         let bad = |msg: &str| HseError::ConfigInvalid(msg.to_string());
+        if !matches!(self.artifacts.mode.as_str(), "memory" | "debug") {
+            return Err(bad(&format!("artifacts.mode 必须是 memory/debug: {}", self.artifacts.mode)));
+        }
+        if !matches!(self.recognition.ocr_density.as_str(), "default" | "adaptive" | "dense") {
+            return Err(bad(&format!("recognition.ocr_density 必须是 default/adaptive/dense: {}", self.recognition.ocr_density)));
+        }
         if self.video.trim().is_empty() { return Err(bad("video 不能为空")); }
         if self.workdir.trim().is_empty() { return Err(bad("workdir 不能为空")); }
         if !std::path::Path::new(&self.video).is_file() {
@@ -543,6 +560,7 @@ impl Config {
             recognition: RecognitionConfig::default(),
             post: PostConfig::default(),
             output: OutputConfig::default(),
+            artifacts: ArtifactsConfig::default(),
         }
     }
 }
@@ -562,7 +580,7 @@ mod tests {
         assert_eq!(p.right(), 22);
     }
 
-    /// BUG-01/07 回归：事故任务的真实 ROI（宽高双奇数、y 也是奇数）。
+    /// 真实奇数 ROI（x=878, y=1905, 2401×191）的对齐回归。
     #[test]
     fn roi_align_chroma_real_case() {
         let r = Roi { x: 878, y: 1905, width: 2401, height: 191 };

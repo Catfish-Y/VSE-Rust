@@ -10,7 +10,7 @@
     if (!taskId) return;
     loaded = false;
     loadErr = "";
-    invoke("read_output", { taskId, file: "subtitles.srt" })
+    invoke("read_output", { taskId })
       .then((t) => { srt = t; loaded = true; })
       .catch((e) => { loadErr = String(e); loaded = true; });
   });
