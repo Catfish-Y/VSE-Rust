@@ -3,7 +3,7 @@
 //! 订阅器只安装一次，之后调用 `init`/`set_file` 只切换日志文件目标。
 
 use std::fs::File;
-use std::io::{self, Write};
+use std::io;
 use std::path::Path;
 use std::sync::Mutex;
 

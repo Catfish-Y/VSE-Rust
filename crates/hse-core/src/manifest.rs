@@ -204,6 +204,7 @@ impl Manifest {
     /// - hash（识别/网格/后处理）失配 → 重置 M3–M6
     /// - detect_hash（检测参数）失配 → 重置 M1–M6
     /// - strip_hash（条带参数）失配 → 重置 M2–M6
+    ///
     /// 返回是否发生了重置。
     pub fn check_config_hash(&mut self, hash: &str, detect_hash: &str, strip_hash: &str) -> Result<bool> {
         let mut reset_from: Option<usize> = None; // 0=M0 .. 6=M6

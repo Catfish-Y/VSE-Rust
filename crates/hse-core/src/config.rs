@@ -529,10 +529,10 @@ impl Config {
         }
         if self.detection.engine == "vsf" {
             let p = self.detection.vsf_path.as_deref().unwrap_or("");
-            if p.is_empty() || !std::path::Path::new(p).is_file() {
-                if !self.detection.native_fallback {
-                    return Err(bad("engine=vsf 需要有效 vsf_path，或开启 native_fallback"));
-                }
+            if (p.is_empty() || !std::path::Path::new(p).is_file())
+                && !self.detection.native_fallback
+            {
+                return Err(bad("engine=vsf 需要有效 vsf_path，或开启 native_fallback"));
             }
         } else if self.detection.engine != "native" {
             return Err(bad(&format!("未知 detection.engine: {}", self.detection.engine)));
