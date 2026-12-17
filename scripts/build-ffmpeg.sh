@@ -95,7 +95,7 @@ unpack "$work/downloads/bzip2-${BZIP2_VERSION}.tar.gz" "$work/src/bzip2"
 # （ArraySize=10），而 D3D11 对 NV12/P010 数组 + RENDER_TARGET 一律返回
 # E_INVALIDARG（Intel/NVIDIA 均失败），且它没有裁剪参数。补丁改为单 slice 纹理
 # 并支持 crop_x/crop_y/crop_w/crop_h 源矩形裁剪（同时是 LGPL 要求的修改说明）。
-# scale_d3d12（hse6，D3D12VA 默认链）：上游 9.1 只有缩放、无裁剪参数；补丁在
+# scale_d3d12（hse6 引入、hse7 修正，D3D12VA 默认链）：上游 9.1 只有缩放、无裁剪参数；补丁在
 # VPP Transform 中用 SourceRectangle 裁剪 ROI，并修正宽高比字段为方形像素，
 # 使 GPU 侧完成 1:1 ROI 裁剪后只回读 ROI 小帧（D3D12 输出池无需 D3D11 的
 # 数组 workaround，也不存在 Intel FourCC 输入视图问题）。

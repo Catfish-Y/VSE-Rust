@@ -277,9 +277,11 @@ fn probe_stream_info(video: &Path) -> Result<StreamInfo, String> {
 /// 设备可用、该视频确实能硬解且 VPP 裁剪可执行。输出固定 64×64 灰度（4096 字节），
 /// 避免为大分辨率视频传输整帧。
 fn probe_hw_decode(video: &Path, adapter: u32, sw_format: &str, api: HwApi) -> Result<(), String> {
+    // 注意：scale_d3d12 的尺寸选项是 w/h，scale_d3d11 是 width/height，二者不通用。
+    // 写错会导致 ffmpeg 报 "Option not found" → 探测失败 → 错误回退到另一后端。
     let vf = match api {
         HwApi::D3d12va => format!(
-            "fps=1,scale_d3d12=width=64:height=64:format={sw_format}:crop_x=0:crop_y=0:crop_w=64:crop_h=64,\
+            "fps=1,scale_d3d12=w=64:h=64:format={sw_format}:crop_x=0:crop_y=0:crop_w=64:crop_h=64,\
              hwdownload,format={sw_format},{},format=gray",
             D3D12_COLOR_RESET
         ),

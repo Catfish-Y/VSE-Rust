@@ -135,13 +135,18 @@ fn build_video_filters(plan: &DecodePlan, spec: &FrameReaderSpec<'_>, width: u32
         let sw = plan.hw_format.unwrap_or("nv12");
         let api = plan.hw_api.unwrap_or(HwApi::D3d11va);
         if let Some((x, y, w, h)) = spec.roi {
-            // VPP 源矩形裁剪，输出尺寸=ROI 尺寸（1:1 不缩放；out_width 仍由 CPU scale 处理）
+            // VPP 源矩形裁剪，输出尺寸=ROI 尺寸（1:1 不缩放；out_width 仍由 CPU scale 处理）。
+            // 尺寸选项名两滤镜不同：scale_d3d12 用 w/h，scale_d3d11 用 width/height。
+            let size_opts = match api {
+                HwApi::D3d12va => format!("w={w}:h={h}"),
+                HwApi::D3d11va => format!("width={w}:height={h}"),
+            };
             let scale_filter = match api {
                 HwApi::D3d12va => "scale_d3d12",
                 HwApi::D3d11va => "scale_d3d11",
             };
             filters.push(format!(
-                "{scale_filter}=width={w}:height={h}:format={sw}:crop_x={x}:crop_y={y}:crop_w={w}:crop_h={h}"
+                "{scale_filter}={size_opts}:format={sw}:crop_x={x}:crop_y={y}:crop_w={w}:crop_h={h}"
             ));
         }
         filters.push("hwdownload".into());
@@ -716,7 +721,7 @@ mod tests {
         let f = build_video_filters(&gpu_plan(HwApi::D3d12va, "nv12"), &s, 2220, 136);
         assert_eq!(f, vec![
             "fps=5",
-            "scale_d3d12=width=2220:height=136:format=nv12:crop_x=838:crop_y=1924:crop_w=2220:crop_h=136",
+            "scale_d3d12=w=2220:h=136:format=nv12:crop_x=838:crop_y=1924:crop_w=2220:crop_h=136",
             "hwdownload",
             "format=nv12",
             D3D12_COLOR_RESET,
@@ -727,7 +732,7 @@ mod tests {
         let f10 = build_video_filters(&gpu_plan(HwApi::D3d12va, "p010le"), &s10, 2220, 136);
         assert_eq!(f10, vec![
             "fps=5",
-            "scale_d3d12=width=2220:height=136:format=p010le:crop_x=838:crop_y=1924:crop_w=2220:crop_h=136",
+            "scale_d3d12=w=2220:h=136:format=p010le:crop_x=838:crop_y=1924:crop_w=2220:crop_h=136",
             "hwdownload",
             "format=p010le",
             D3D12_COLOR_RESET,
@@ -750,7 +755,7 @@ mod tests {
         let f3 = build_video_filters(&gpu_plan(HwApi::D3d12va, "nv12"), &s3, 160, 48);
         assert_eq!(f3, vec![
             "fps=5",
-            "scale_d3d12=width=200:height=60:format=nv12:crop_x=0:crop_y=0:crop_w=200:crop_h=60",
+            "scale_d3d12=w=200:h=60:format=nv12:crop_x=0:crop_y=0:crop_w=200:crop_h=60",
             "hwdownload",
             "format=nv12",
             D3D12_COLOR_RESET,

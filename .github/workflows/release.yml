@@ -139,31 +139,16 @@ jobs:
             dist/hse-desktop-windows-x64-setup.exe
           generate_release_notes: true
           body: |
-            ## 本次更新（v0.6.0）
+            ## 本次更新（v0.6.1）
 
-            **GPU 解码默认升级为 D3D12VA（失败自动回退 D3D11VA）**：GPU 模式优先走
-            `d3d12va`，在 GPU 侧完成 `fps` 降采样与字幕 ROI 裁剪
-            （`scale_d3d12` VPP `SourceRectangle` 源矩形），经 `hwdownload` 只回读 ROI
-            小帧，并用 `setparams` 复位滤镜写入的 bt709/tv 色彩元数据（避免灰度偏移）；
-            D3D12VA 探测失败（旧 FFmpeg / 驱动不支持 / 编码不兼容）自动回退 D3D11VA
-            （hse5 链），两者都失败才回退 CPU 并记录告警。配套 FFmpeg 配方升级 hse6
-            （启用 `--enable-d3d12va` 与 6 个 `*_d3d12va` hwaccel、新增
-            `scale_d3d12`/`setparams` 滤镜与 ROI 裁剪补丁）。主界面预览下方两行实时显示
-            真实生效设备：视频解码 `D3D12VA@<显卡>` / `D3D11VA@<显卡>` / `CPU`，字幕识别
-            `DirectML@<显卡>` / `CPU`。
-
-            **识别批大小真正生效**：此前 ONNX 只在单条带内按 `rec_batch` 分块，而普通
-            字幕每条带只有一个文本框，批恒为 1，调节 8/64/500 均无变化。现改为把全部
-            条带的文本框合并后按 `rec_batch` 跨条带统一送 rec 模型（并省去内存模式的
-            PNG 往返），上限提升到 1000；识别结果不变，大批量可显著提高吞吐。
-
-            **任务终止与缓存清理**：GUI 新增「终止任务」按钮（弹窗确认后协作式停止，
-            帧循环/识别批/阶段边界检查，已完成阶段保留、可续跑）；设置中心新增「缓存与
-            维护」，一键清除全部历史任务存储（任务运行中拒绝清理）。
-
-            **CI/Release 构建提速**：修复「先 cargo build 再 tauri build」实际未复用、
-            workspace crate 全量重编的问题，改为单次 tauri 构建同时产出 CLI/server/desktop；
-            所有 action 升至 Node 24 大版本，清除 Node 20 弃用告警。
+            **修复 D3D12VA 实际应用未生效**：v0.6.0 中 GPU 解码虽设计为默认 D3D12VA，
+            但两个 bug 导致探测必然失败、始终回退到 D3D11VA：一是滤镜尺寸选项名写错
+            （`scale_d3d12` 应为 `w`/`h`，误用了 `scale_d3d11` 的 `width`/`height`）；
+            二是 FFmpeg 的 `scale_d3d12` 裁剪补丁漏改 VPP 的 `SourceSizeRange` /
+            `InputSample`，仍锁死为输入全帧尺寸，任何小于全帧的 ROI 裁剪都会在
+            `ProcessFrames` 报 E_INVALIDARG。本版修正了探测链、正式解码链与 FFmpeg 补丁
+            （配方升级 hse7），GPU 模式现在能真正走 D3D12VA，界面「视频解码」也会如实
+            显示 `D3D12VA@<显卡>`；D3D12VA 不可用时仍按 D3D11VA → CPU 顺序回退。
 
             ---
 

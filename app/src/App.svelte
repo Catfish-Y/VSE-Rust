@@ -10,7 +10,7 @@
   import { loadSettings, toSettingsArg } from "./lib/settings.js";
 
   // 与 tauri.conf.json / Cargo.toml 的版本号保持同步
-  const APP_VERSION = "0.6.0";
+  const APP_VERSION = "0.6.1";
   // 与 scripts/build-ffmpeg.sh 的容器白名单对应；文件选择框与拖放共用同一份校验
   const VIDEO_EXTS = [
     "mp4", "m4v", "mov", "mkv", "webm", "avi", "flv", "ts",

@@ -275,7 +275,7 @@ try {
         '-hide_banner','-loglevel','error','-y',
         '-hwaccel','d3d12va','-hwaccel_device','0','-hwaccel_output_format','d3d12',
         '-i',$ts,'-frames:v','1','-an','-sn',
-        '-vf','fps=5,scale_d3d12=width=200:height=60:format=nv12:crop_x=60:crop_y=170:crop_w=200:crop_h=60,hwdownload,format=nv12,setparams=range=unknown:colorspace=unknown:color_primaries=unknown:color_trc=unknown,format=gray',
+        '-vf','fps=5,scale_d3d12=w=200:h=60:format=nv12:crop_x=60:crop_y=170:crop_w=200:crop_h=60,hwdownload,format=nv12,setparams=range=unknown:colorspace=unknown:color_primaries=unknown:color_trc=unknown,format=gray',
         '-f','rawvideo','-pix_fmt','gray','pipe:1'
     ) -NoNewWindow -Wait -PassThru -RedirectStandardOutput $hwOut12 -RedirectStandardError $hwErr12
     $len = if (Test-Path $hwOut12) { (Get-Item $hwOut12).Length } else { 0 }
