@@ -21,7 +21,7 @@
 
 ## 发布关键约束
 
-1. **tag 必须打在自身 CI 全绿且产物齐全的 commit 上**：复用按 tag 指向的 commit 找 run，不能指望打 tag 时顺带跑该 commit 的 CI。
+1. **tag 必须打在自身 CI 全绿且产物齐全的 commit 上**：复用按 tag 指向的 commit 找 run，不能指望打 tag 时顺带跑该 commit 的 CI。回填提交（`[skip ci]`）不产生 CI run，若直接在其上打 tag 会回退路径 B（重编、无亮点正文）；此时先在 Actions 手动触发 `ci.yml`（已支持 `workflow_dispatch`），成功后再打 tag 仍走路径 A，或补一个普通提交等其 CI 全绿。
 2. **发布正文**：路径 A 的 `Publish Release` 步骤带版本亮点 body；路径 B 的发布步骤只开 `generate_release_notes`。v0.3.1 走路径 B，发布页只有自动 changelog。若亮点缺失，手动补 Release Notes，或下次统一两处 body。
 3. **复用前自检**：便携包与安装器同源同字节（同一 job、同一次 cargo 编译、同一 `dist/`）；29 项资产 = 17 基础 + 12 模型，逐项复核字节数。
 4. **逐档冒烟**：三档 det 参数与 rec 字典互不相同（tiny 6906 / small 18710 / medium 18710），只测默认档会漏掉换档失配。

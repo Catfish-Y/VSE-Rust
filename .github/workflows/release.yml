@@ -38,9 +38,9 @@ jobs:
         run: |
           set -euo pipefail
           echo "查找 commit $SHA 的成功 CI 运行…"
-          # 只认 workflow 文件名 ci.yml + event=push + 同 SHA + conclusion=success
+          # 只认 workflow 文件名 ci.yml + 同 SHA + conclusion=success（push 或手动触发均可）
           run_id=$(gh run list \
-            --repo "$REPO" --workflow ci.yml --event push \
+            --repo "$REPO" --workflow ci.yml \
             --commit "$SHA" --status success --limit 1 \
             --json databaseId --jq '.[0].databaseId // empty')
           if [ -z "$run_id" ]; then

@@ -5,6 +5,7 @@ on:
     branches: [main, master]
   pull_request:
     branches: [main, master]
+  workflow_dispatch:
 
 # resolve-ffmpeg.ps1 首次引导需要 dispatch ffmpeg.yml 并轮询其状态
 permissions:
