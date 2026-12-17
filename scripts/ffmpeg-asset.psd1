@@ -44,13 +44,13 @@
     Archive    = 'hse-ffmpeg-9.1-win64-lgpl.zip'
     MaxTotalMB = 60
     Files      = @(
-        @{ Name = 'ffmpeg.exe';                       Size = 0; Sha256 = '' }
-        @{ Name = 'ffprobe.exe';                      Size = 0; Sha256 = '' }
-        @{ Name = 'BUILD-INFO.txt';                   Size = 0; Sha256 = '' }
-        @{ Name = 'licenses/FFmpeg-COPYING.LGPLv2.1'; Size = 0; Sha256 = '' }
-        @{ Name = 'licenses/FFmpeg-LICENSE.md';       Size = 0; Sha256 = '' }
-        @{ Name = 'licenses/dav1d-COPYING';           Size = 0; Sha256 = '' }
-        @{ Name = 'licenses/zlib-LICENSE';            Size = 0; Sha256 = '' }
-        @{ Name = 'licenses/bzip2-LICENSE';           Size = 0; Sha256 = '' }
+        @{ Name = 'ffmpeg.exe';                       Size = 12271616; Sha256 = '4475357eefe61cffc30828b4378356add8dd9fcc67c2c41ccd48e11e9bdf831d' }
+        @{ Name = 'ffprobe.exe';                      Size = 12060672; Sha256 = '08fafbce26636a3b46b6fbfa6823af3dd1214288bfe1595d2e00a73632f24038' }
+        @{ Name = 'BUILD-INFO.txt';                   Size = 2574; Sha256 = '1f0bbd0f4aa7886898e8784df5e9f34d4770c103a7e573bf8e6369729872264f' }
+        @{ Name = 'licenses/FFmpeg-COPYING.LGPLv2.1'; Size = 26517; Sha256 = '246041b6ecf9bc32d718a62c57877c78b5eb397b6467e74ed7ae2626ab189c30' }
+        @{ Name = 'licenses/FFmpeg-LICENSE.md';       Size = 4352; Sha256 = 'e6dc72d5665a1ebd6dcc841de59278dad4ca77ecc47b03f1064a55c3e9ea8bb8' }
+        @{ Name = 'licenses/dav1d-COPYING';           Size = 1317; Sha256 = 'dd92c3c2247c5651606fc23a5e2d6a1ebc5ace9a3e49cbde0e12f05ad1cb1ee5' }
+        @{ Name = 'licenses/zlib-LICENSE';            Size = 1002; Sha256 = '845efc77857d485d91fb3e0b884aaa929368c717ae8186b66fe1ed2495753243' }
+        @{ Name = 'licenses/bzip2-LICENSE';           Size = 1896; Sha256 = 'c6dbbf828498be844a89eaa3b84adbab3199e342eb5cb2ed2f0d4ba7ec0f38a3' }
     )
 }
