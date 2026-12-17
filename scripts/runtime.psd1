@@ -21,11 +21,11 @@
         Version     = '1.22.0'
         UpstreamUrl = 'https://www.nuget.org/api/v2/package/Microsoft.ML.OnnxRuntime.DirectML/1.22.0'
         Zip         = 'onnxruntime-1.22.0-win-x64-hse.zip'
-        ZipSize     = 0
-        ZipSha256   = ''
+        ZipSize     = 6175822
+        ZipSha256   = 'faaaa2d97559fcfd5b2c2f8ba8ed2c89b0a7e65174f3f3a651e8fbca60e92656'
         Files       = @(
-            @{ Name = 'onnxruntime.dll';     Size = 0; Sha256 = '' }
-            @{ Name = 'ONNXRUNTIME_LICENSE'; Size = 0; Sha256 = '' }
+            @{ Name = 'onnxruntime.dll';     Size = 16471584; Sha256 = '95366724919f4e95ecc60010912ed538ad9804b6683fbd0aad389749102834b9' }
+            @{ Name = 'ONNXRUNTIME_LICENSE'; Size = 1094; Sha256 = 'c250d6278f0b47a6439fb7592b08b58a55eb9f535aa49a1db63211c3f982b674' }
         )
     }
     DirectMl      = @{
